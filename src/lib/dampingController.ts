@@ -23,7 +23,10 @@ import {
 } from './dampingSignal';
 import { buildVibrationRequest } from './vibration';
 
-export type DampingSeed = Pick<DampingSession, 'data_origin' | 'device' | 'setup'> & { id: string };
+export type DampingSeed = Pick<DampingSession, 'data_origin' | 'device' | 'setup'> & {
+  id: string;
+  participant_name?: string | null;
+};
 export type DampingSnapshot = {
   stage: 'ready' | 'countdown' | 'recording' | 'saving' | 'result';
   elapsed_ms: number;
@@ -78,6 +81,7 @@ export function createDampingSession(
     data_origin: seed.data_origin,
     session: {
       id: seed.id,
+      participant_name: seed.participant_name?.trim() || null,
       started_at_utc: utc,
       ended_at_utc: null,
       planned_duration_ms: recordingDuration(config),

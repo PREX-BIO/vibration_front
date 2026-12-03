@@ -146,6 +146,8 @@ export type DampingSession = {
   source_analysis_version?: string;
   session: {
     id: string;
+    /** Missing in historical records; null for unnamed synthetic sessions. */
+    participant_name?: string | null;
     started_at_utc: string;
     ended_at_utc: string | null;
     planned_duration_ms: number;

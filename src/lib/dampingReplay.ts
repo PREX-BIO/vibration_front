@@ -167,6 +167,9 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     c = input.config;
   if (
     typeof s.id !== 'string' ||
+    (s.participant_name !== undefined &&
+      s.participant_name !== null &&
+      typeof s.participant_name !== 'string') ||
     typeof s.started_at_utc !== 'string' ||
     !Number.isFinite(Date.parse(s.started_at_utc)) ||
     !['completed', 'aborted'].includes(String(s.status)) ||

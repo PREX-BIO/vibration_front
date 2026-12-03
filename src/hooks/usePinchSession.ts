@@ -201,7 +201,11 @@ export function usePinchSession() {
     };
   }, [active]);
 
-  const start = async (environment: MeasurementEnvironment, device: string) => {
+  const start = async (
+    environment: MeasurementEnvironment,
+    device: string,
+    participantName: string,
+  ) => {
     if (
       !supportsLive ||
       sensor !== 'available' ||
@@ -210,6 +214,11 @@ export function usePinchSession() {
       snapshot.stage !== 'ready'
     )
       return;
+    const name = participantName.trim();
+    if (!name) {
+      setActionError('측정할 사람의 이름을 입력해 주세요.');
+      return;
+    }
     operation.current = true;
     setBusy(true);
     setActionError(null);
@@ -230,6 +239,7 @@ export function usePinchSession() {
       controller.current?.start(
         {
           id: `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          participant_name: name,
           data_origin: 'live',
           device: {
             model: device || null,

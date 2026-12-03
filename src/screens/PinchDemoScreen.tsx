@@ -77,6 +77,7 @@ export default function PinchDemoScreen() {
   const [environment, setEnvironment] = useState(DEFAULT_MEASUREMENT_ENVIRONMENT);
   const [instructions, setInstructions] = useState(false);
   const [device, setDevice] = useState('');
+  const [participantName, setParticipantName] = useState('');
   const [felt, setFelt] = useState<boolean | null>(null),
     [tested, setTested] = useState(false);
   const [details, setDetails] = useState(false),
@@ -233,6 +234,28 @@ export default function PinchDemoScreen() {
                   </Text>
                 </View>
               )}
+              <Text style={[styles.label, { color: colors.text }]}>측정자 이름 (필수)</Text>
+              <TextInput
+                value={participantName}
+                onChangeText={setParticipantName}
+                maxLength={100}
+                autoCorrect={false}
+                placeholder="측정할 사람의 이름"
+                accessibilityLabel="측정자 이름 (필수)"
+                placeholderTextColor={colors.secondaryText}
+                editable={!flow.busy && !flow.testing}
+                style={[
+                  styles.input,
+                  {
+                    color: colors.text,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface,
+                  },
+                ]}
+              />
+              <Text style={[styles.small, { color: colors.secondaryText }]}>
+                입력한 이름은 측정 결과 JSON에 함께 저장됩니다.
+              </Text>
               <Text style={[styles.section, { color: colors.text }]}>측정 환경</Text>
               <Text style={[styles.small, { color: colors.secondaryText }]}>
                 지금 측정할 조건을 선택해 주세요. 선택한 환경은 측정 결과와 함께 저장됩니다.
@@ -325,6 +348,9 @@ export default function PinchDemoScreen() {
               <View style={[styles.setupSummary, { backgroundColor: colors.surfaceMuted }]}>
                 <Text style={[styles.label, { color: colors.text }]}>이번 측정 조건</Text>
                 <Text style={[styles.small, { color: colors.secondaryText }]}>
+                  측정자: {participantName.trim() || '이름을 입력해 주세요'}
+                </Text>
+                <Text style={[styles.small, { color: colors.secondaryText }]}>
                   {describeMeasurementSetup(createMeasurementSetup(environment))}
                 </Text>
               </View>
@@ -335,13 +361,14 @@ export default function PinchDemoScreen() {
                   !flow.supportsLive ||
                   flow.sensor !== 'available' ||
                   felt !== true ||
+                  !participantName.trim() ||
                   flow.testing ||
                   flow.busy
                 }
                 onPress={() => {
                   setDetails(false);
                   setSelectedId(null);
-                  void flow.start(environment, device);
+                  void flow.start(environment, device, participantName);
                 }}
               />
               {felt !== true && flow.supportsLive && (
@@ -447,6 +474,9 @@ export default function PinchDemoScreen() {
               {result && (
                 <View style={[styles.setupSummary, { backgroundColor: colors.surfaceMuted }]}>
                   <Text style={[styles.label, { color: colors.text }]}>기록된 측정 환경</Text>
+                  <Text style={[styles.small, { color: colors.secondaryText }]}>
+                    측정자: {session.session.participant_name || '미기록'}
+                  </Text>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
                     {describeMeasurementSetup(session.setup)}
                   </Text>
