@@ -13,6 +13,10 @@ import {
   type AndroidVibrationPreference,
 } from '@/lib/androidVibration';
 import {
+  DEFAULT_IOS_VIBRATION_PREFERENCE,
+  resolveIOSVibrationPreference,
+} from '@/lib/iosVibration';
+import {
   prepareContinuousVibration,
   startContinuousVibration,
   startAndroidWaveform,
@@ -25,7 +29,7 @@ import { DampingController, DAMPING_INITIAL, type DampingSnapshot } from '@/lib/
 import { pickSessionJson, saveSession, shareSession } from '@/lib/sessionFile';
 import type { SavedFile } from '@/lib/sessionJson';
 import { reanalyzeDamping } from '@/lib/dampingSignal';
-import type { DampingSession, SensorAccess } from '@/types/damping';
+import type { DampingSession, SensorAccess, IOSVibrationPreference } from '@/types/damping';
 import type { MeasurementEnvironment } from '@/types/setup';
 import { createMeasurementSetup } from '@/lib/measurementSetup';
 
@@ -61,9 +65,14 @@ export function usePinchSession() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [vibrationEnabled, setVibrationEnabled] = useState(true);
   const [androidVibrationSelection, setAndroidVibrationPreference] =
     useState<AndroidVibrationPreference>(DEFAULT_ANDROID_VIBRATION_PREFERENCE);
   const androidVibrationPreference = resolveAndroidVibrationPreference(androidVibrationSelection);
+  const [iosVibrationSelection, setIOSVibrationPreference] = useState<IOSVibrationPreference>(
+    DEFAULT_IOS_VIBRATION_PREFERENCE,
+  );
+  const iosVibrationPreference = resolveIOSVibrationPreference(iosVibrationSelection);
   const controller = useRef<DampingController | null>(null);
   const sessionRef = useRef<DampingSession | null>(null);
   const mounted = useRef(false);
@@ -235,7 +244,7 @@ export function usePinchSession() {
         throw new Error('앱을 화면에 연 상태에서 다시 시작해 주세요.');
       if (!accel.available || accel.permission !== 'granted')
         throw new Error('가속도계 접근 권한을 확인해 주세요.');
-      prepareContinuousVibration();
+      if (vibrationEnabled) prepareContinuousVibration(iosVibrationPreference);
       controller.current?.start(
         {
           id: `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -254,6 +263,8 @@ export function usePinchSession() {
           setup: createMeasurementSetup(environment),
         },
         androidVibrationPreference,
+        iosVibrationPreference,
+        vibrationEnabled,
       );
     } catch (error) {
       if (mounted.current) setActionError(errorMessage(error));
@@ -264,12 +275,23 @@ export function usePinchSession() {
   };
 
   const testVibration = () => {
-    if (!supportsLive || snapshot.stage !== 'ready' || testTimer.current || operation.current)
+    if (
+      !vibrationEnabled ||
+      !supportsLive ||
+      snapshot.stage !== 'ready' ||
+      testTimer.current ||
+      operation.current
+    )
       return;
     setActionError(null);
     try {
-      prepareContinuousVibration();
-      startContinuousVibration(800, protocol.haptic_intensity, protocol.haptic_sharpness);
+      prepareContinuousVibration(iosVibrationPreference);
+      startContinuousVibration(
+        800,
+        protocol.haptic_intensity,
+        protocol.haptic_sharpness,
+        iosVibrationPreference,
+      );
       setTesting(true);
       testTimer.current = setTimeout(cancelTest, 800);
     } catch (error) {
@@ -367,9 +389,13 @@ export function usePinchSession() {
     actionError,
     busy,
     testing,
+    vibrationEnabled,
+    setVibrationEnabled,
     detectedModel,
     androidVibrationPreference,
     setAndroidVibrationPreference,
+    iosVibrationPreference,
+    setIOSVibrationPreference,
     start,
     testVibration,
     showReplay,

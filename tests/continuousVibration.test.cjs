@@ -5,8 +5,8 @@ const {
 } = require('../.test-build/lib/continuousVibrationDriver.js');
 const {
   supportsDampingMeasurement,
-  dampingProtocolForPlatform,
-  DAMPING_PROTOCOL,
+  legacyDampingProtocolForPlatform: dampingProtocolForPlatform,
+  LEGACY_DAMPING_PROTOCOL: DAMPING_PROTOCOL,
 } = require('../.test-build/config/dampingProtocol.js');
 
 function devices() {
@@ -18,7 +18,7 @@ function devices() {
       cancel: () => log.push(['android.stop']),
     },
     ios: {
-      apiVersion: 2,
+      apiVersion: 5,
       isSupported: () => true,
       prepare: () => log.push(['ios.prepare']),
       schedule: (_id, delay, ms, intensity, sharpness) =>
@@ -63,7 +63,7 @@ test('iOS exclusively uses Core Haptics for preparation, playback and cancellati
   output.prepare();
   output.start(25000);
   output.stop();
-  assert.deepEqual(d.log, [['ios.prepare'], ['ios.schedule', 0, 25000, 1.0, 0.5], ['ios.stop']]);
+  assert.deepEqual(d.log, [['ios.prepare'], ['ios.schedule', 0, 25000, 1.0, null], ['ios.stop']]);
 });
 
 test('Android waveform playback forwards the whole finite pattern once and rejects removed repeat mode', () => {
@@ -157,8 +157,15 @@ test('live platform selection preserves the shared 3–28s protocol and the orig
         ...config,
         vibration_mode: before.vibration_mode,
         protocol_version: before.protocol_version,
+        haptic_sharpness: before.haptic_sharpness,
+        haptic_settings_id: before.haptic_settings_id,
       },
       before,
+    );
+    assert.equal(config.haptic_sharpness, platform === 'ios' ? null : 0.5);
+    assert.equal(
+      config.haptic_settings_id,
+      platform === 'ios' ? 'continuous_i1.0_sharpness_unspecified_v1' : 'continuous_i1.0_s0.5_v1',
     );
   }
   assert.deepEqual(DAMPING_PROTOCOL, before);
@@ -166,11 +173,14 @@ test('live platform selection preserves the shared 3–28s protocol and the orig
 
 test('old iOS binary requires reinstall rather than silently using the previous API', () => {
   const d = devices();
-  const output = createContinuousVibrationDriver('ios', d.android, {
-    ...d.ios,
-    apiVersion: undefined,
-  });
-  assert.throws(() => output.prepare(), /다시 빌드/);
+  for (const version of [undefined, 2, 3, 4]) {
+    const output = createContinuousVibrationDriver('ios', d.android, {
+      ...d.ios,
+      apiVersion: version,
+    });
+    assert.throws(() => output.prepare(), /OFF\/ON.*다시 빌드/);
+    assert.throws(() => output.start(800), /OFF\/ON.*다시 빌드/);
+  }
   assert.deepEqual(d.log, []);
 });
 
@@ -204,10 +214,89 @@ test('iOS scheduling passes the fixed settings and removes only its own event li
     intensity: DAMPING_PROTOCOL.haptic_intensity,
     sharpness: DAMPING_PROTOCOL.haptic_sharpness,
   });
-  assert.deepEqual(d.log, [['session', 3000, 25000, 1.0, 0.5]]);
+  assert.deepEqual(d.log, [['session', 3000, 25000, 1.0, null]]);
   assert.equal(receipt.playback_id, 'session');
   callback({ type: 'engine_reset' });
   assert.deepEqual(events, [{ type: 'engine_reset' }]);
   remove();
   assert.equal(removed, true);
+});
+
+test('iOS waveform once omits sharpness through the v5 scheduler, including the short vibration test', () => {
+  const d = devices();
+  const native = {
+    ...d.ios,
+    apiVersion: 5,
+    scheduleWaveform: (...args) => {
+      d.log.push(['ios.waveform', ...args.slice(1)]);
+      return { playback_id: args[0] };
+    },
+  };
+  const output = createContinuousVibrationDriver('ios', d.android, native);
+  output.prepare('waveform_once');
+  output.start(800, 1.0, null, 'waveform_once');
+  output.stop();
+  const receipt = output.schedule({
+    playback_id: 'comparison',
+    delay_ms: 3000,
+    duration_ms: 25000,
+    intensity: 1.0,
+    sharpness: null,
+    playback_mode: 'waveform_once',
+  });
+  output.stop();
+  output.start(25000); // Default must still use the original single event.
+  assert.equal(receipt.playback_id, 'comparison');
+  assert.deepEqual(d.log, [
+    ['ios.prepare'],
+    ['ios.waveform', 0, 800, 1, null],
+    ['ios.stop'],
+    ['ios.waveform', 3000, 25000, 1, null],
+    ['ios.stop'],
+    ['ios.schedule', 0, 25000, 1, null],
+  ]);
+});
+
+test('an old binary or missing waveform method cannot silently run the standard iOS mode', () => {
+  for (const version of [2, 3, 4, 5]) {
+    const d = devices();
+    const output = createContinuousVibrationDriver('ios', d.android, {
+      ...d.ios,
+      apiVersion: version,
+    });
+    assert.throws(() => output.prepare('waveform_once'), /다시 빌드/);
+    assert.throws(() => output.start(800, 1, 0.5, 'waveform_once'), /다시 빌드/);
+    assert.throws(
+      () =>
+        output.schedule({
+          playback_id: 'comparison',
+          delay_ms: 3000,
+          duration_ms: 25000,
+          intensity: 1,
+          sharpness: 0.5,
+          playback_mode: 'waveform_once',
+        }),
+      /다시 빌드/,
+    );
+    assert.deepEqual(d.log, []);
+  }
+});
+
+test('invalid explicit sharpness never reaches the native scheduler', () => {
+  const d = devices();
+  const output = createContinuousVibrationDriver('ios', d.android, d.ios);
+  for (const sharpness of [undefined, NaN, Infinity, -0.1, 1.1, '0.5']) {
+    assert.throws(
+      () =>
+        output.schedule({
+          playback_id: 'invalid',
+          delay_ms: 3000,
+          duration_ms: 25000,
+          intensity: 1,
+          sharpness,
+        }),
+      /Invalid continuous haptic schedule/,
+    );
+  }
+  assert.deepEqual(d.log, []);
 });

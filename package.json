@@ -17,6 +17,8 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test tests/*.test.cjs",
+    "test:ios-haptics": "bash scripts/test-ios-haptics.sh",
+    "analyze:frequency": "node scripts/analyze-vibration-audio.cjs",
     "lint": "expo lint --no-cache",
     "lint:fix": "expo lint --fix --no-cache",
     "format": "prettier --write .",

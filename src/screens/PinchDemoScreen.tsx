@@ -14,18 +14,28 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { ActionButton } from '@/components/ActionButton';
 import { ContactGuide } from '@/components/ContactGuide';
 import { MeasurementSetupForm, SetupChoices } from '@/components/MeasurementSetupForm';
-import { DampingCharts, RawSensorPlots } from '@/components/DampingCharts';
+import { DampingCharts, PairedReductionCharts, RawSensorPlots } from '@/components/DampingCharts';
 import {
   DAMPING_PROTOCOL,
   phaseLabel,
   phaseSettle,
   recordingDuration,
   vibrationInterval,
+  isPairedProtocol,
+  PAIRED_LEVELS,
 } from '@/config/dampingProtocol';
 import { Colors, type ThemeColors } from '@/constants/theme';
 import { usePinchSession } from '@/hooks/usePinchSession';
-import { detailFrames, phaseAtActual } from '@/lib/dampingSignal';
+import {
+  detailFrames,
+  displayedAcceleration,
+  displayedBaseline,
+  displayedReduction,
+  phaseAtActual,
+  usesBackgroundCorrection,
+} from '@/lib/dampingSignal';
 import type { DampingSession, FeatureFrame, SensorQuality } from '@/types/damping';
+import { PairedDetails, PairedResults } from '@/components/PairedResults';
 import {
   createMeasurementSetup,
   DEFAULT_MEASUREMENT_ENVIRONMENT,
@@ -62,6 +72,18 @@ const LABELS: Record<string, string> = {
   insufficient_valid_windows: '유효 창 80% 미만',
   incomplete_phase: '미완료 구간',
   timing_mismatch: '진동·동작 안내 시간 불일치 · 구간 비교 제외',
+  paired_timing_warning: '진동·동작 안내 지연 기록 있음 · 계산 가능한 수치는 유지',
+  background_unavailable: '초기 배경 보정 불가',
+  background_blocks_missing: '배경 안정성 확인용 표본 부족',
+  background_unstable: '초기 배경 변동 큼 · 재측정 필요',
+  reference_within_background: '기준 신호가 배경과 구분되지 않음',
+  within_background: '초기 배경 수준 · 감소율 판정 보류',
+  post_background_unavailable: '종료 후 배경 확인 불가',
+  post_background_unstable: '종료 후 배경 변동 큼',
+  background_changed: '초반과 종료 후 배경이 다름 · 구간 비교 보류',
+  motor_off: '진동 OFF · 감소율 비교 제외',
+  motor_settle: '진동 안정화 중',
+  phase_transition: '동작 전환 구간',
 };
 const reasons = (values: string[]) => values.map((v) => LABELS[v] ?? v).join(' · ');
 const CONTEXT = {
@@ -85,20 +107,26 @@ export default function PinchDemoScreen() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const { stage, session, elapsed_ms: elapsed } = flow;
   const protocol = session?.config ?? DAMPING_PROTOCOL;
+  const pairedMode = isPairedProtocol(protocol);
   const duration = recordingDuration(protocol);
   const recording = stage === 'recording',
     result = stage === 'saving' || stage === 'result';
   const phase = session ? phaseAtActual(session.phases, elapsed - (result ? 1e-7 : 0)) : undefined;
   const latest = session?.features.at(-1);
+  const lastCompletedPairEnd = session?.paired?.pairs
+    .filter((p) => p.sensors.accelerometer.on.end_ms <= session.session.actual_duration_ms)
+    .at(-1)?.sensors.accelerometer.on.end_ms;
   const defaultFrame =
     session?.features.find(
       (f) =>
         f.window_end_ms ===
-        Math.min(
-          session.phases.find((p) => p.target_level === 'low')?.planned_end_ms ??
-            session.session.actual_duration_ms,
-          session.session.actual_duration_ms,
-        ),
+        (pairedMode
+          ? lastCompletedPairEnd
+          : Math.min(
+              session.phases.find((p) => p.target_level === 'low')?.planned_end_ms ??
+                session.session.actual_duration_ms,
+              session.session.actual_duration_ms,
+            )),
     ) ?? latest;
   const selected = result
     ? (session?.features.find((f) => f.frame_id === selectedId) ?? defaultFrame)
@@ -109,15 +137,31 @@ export default function PinchDemoScreen() {
     () => (session && result && shortWindow ? detailFrames(session) : undefined),
     [session, result, shortWindow],
   );
-  const androidVibrationStatus =
-    flow.androidVibrationPreference === 'waveform_once' ? '파형 1회 선택됨' : '기본 방식 선택됨';
+  const vibrationPreference = !flow.vibrationEnabled
+    ? 'off'
+    : Platform.OS === 'ios'
+      ? flow.iosVibrationPreference
+      : flow.androidVibrationPreference;
+  const vibrationStatus =
+    vibrationPreference === 'off'
+      ? '진동 OFF · 대조 측정'
+      : vibrationPreference === 'waveform_once'
+        ? '파형 1회 선택됨'
+        : '기본 방식 선택됨';
+  const motorDisabled = session
+    ? session.config.vibration_enabled === false
+    : !flow.vibrationEnabled;
   const title =
     stage === 'ready'
-      ? '진동 신호 감소율'
+      ? motorDisabled
+        ? '진동 없는 대조 측정'
+        : '같은 힘의 OFF / ON 비교'
       : stage === 'countdown'
         ? '자세를 잡아 주세요'
         : recording
-          ? (phase?.cue ?? '그대로 유지')
+          ? motorDisabled && phase?.motor_on
+            ? `${PAIRED_LEVELS.find((p) => p.id === phase.pair_id)?.label ?? '현재 자세'} · 같은 힘 유지 · 진동 OFF`
+            : (phase?.cue ?? '그대로 유지')
           : session?.session.status === 'completed'
             ? '기록을 마쳤습니다'
             : '부분 기록을 보존했습니다';
@@ -151,10 +195,21 @@ export default function PinchDemoScreen() {
           <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
             {title}
           </Text>
+          {motorDisabled && stage !== 'ready' && (
+            <Text style={[styles.body, { color: colors.primary }]}>
+              진동 OFF · 전체 구간에서 진동 없이 센서만 기록합니다.
+            </Text>
+          )}
           {stage === 'ready' && (
             <>
               <Text style={[styles.body, { color: colors.secondaryText }]}>
-                집는 정도를 바꾸면 가속도 변동이 기준보다 얼마나 줄거나 늘어나는지 관찰합니다.
+                {motorDisabled
+                  ? '진동 없이 같은 31초 동안 가속도와 각속도를 기록하는 대조 측정입니다.'
+                  : '각 힘에서 진동 OFF 3초와 ON 4초를 한 쌍으로 기록합니다. 가속도와 각속도의 같은 주기 성분을 각각 비교합니다.'}
+              </Text>
+              <Text style={[styles.small, { color: colors.secondaryText }]}>
+                OFF가 시작될 때만 힘을 바꾸세요. 진동이 켜져도 같은 힘을 유지하고, 28초에 힘을 풀어
+                주세요.
               </Text>
               <ContactGuide
                 colors={colors}
@@ -186,19 +241,25 @@ export default function PinchDemoScreen() {
                   </Text>
                 </View>
                 <View style={styles.protocolItem}>
-                  <Text style={[styles.small, { color: colors.secondaryText }]}>연속 진동</Text>
+                  <Text style={[styles.small, { color: colors.secondaryText }]}>진동</Text>
                   <Text style={[styles.protocolValue, { color: colors.primary }]}>
-                    {DAMPING_PROTOCOL.vibration_start_ms / 1000}–
-                    {DAMPING_PROTOCOL.vibration_end_ms / 1000}초
+                    {motorDisabled ? '전체 OFF' : '4초 × 4회'}
                   </Text>
                 </View>
               </View>
               <Text style={[styles.body, { color: colors.secondaryText }]}>
-                {DAMPING_PROTOCOL.phases
-                  .filter((p) => p.target_level !== 'off')
-                  .map(phaseLabel)
-                  .join(' → ')}
+                {PAIRED_LEVELS.map((p) => p.label).join(' → ')}
               </Text>
+              <View style={[styles.setupSummary, { backgroundColor: colors.surfaceMuted }]}>
+                {PAIRED_LEVELS.map((p, i) => (
+                  <Text key={p.id} style={[styles.small, { color: colors.text }]}>
+                    {p.label}: OFF {i * 7}–{i * 7 + 3}초 → ON {i * 7 + 3}–{i * 7 + 7}초
+                  </Text>
+                ))}
+                <Text style={[styles.small, { color: colors.secondaryText }]}>
+                  28–31초 힘 풀기 · 각 OFF/ON의 마지막 2초로 계산
+                </Text>
+              </View>
               <Pressable
                 accessibilityRole="button"
                 accessibilityState={{ expanded: instructions }}
@@ -214,18 +275,15 @@ export default function PinchDemoScreen() {
               {instructions && (
                 <View style={styles.group}>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    각 집기·힘 풀기 구간은{' '}
-                    {(DAMPING_PROTOCOL.phases[2].planned_end_ms -
-                      DAMPING_PROTOCOL.phases[2].planned_start_ms) /
-                      1000}
-                    초입니다. 처음 {DAMPING_PROTOCOL.phase_settle_ms / 1000}초에 천천히 힘을 바꾸고
-                    나머지는 유지하세요. 약함·중간·더 셈은 주관적 노력 2/10·4/10·6/10 정도이며 최대
-                    힘을 요구하지 않습니다.
+                    OFF가 시작된 첫 1초 동안 힘을 바꾼 뒤 유지하세요. ON 4초 동안은 같은 힘을
+                    유지합니다. 약함·중간·강함은 주관적 노력 2/10·4/10·6/10 정도이며 최대 힘을
+                    요구하지 않습니다.
                   </Text>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    측정 {DAMPING_PROTOCOL.vibration_start_ms / 1000}–
-                    {DAMPING_PROTOCOL.vibration_end_ms / 1000}초에 연속 진동합니다. 준비 시간은 측정
-                    시간과 별도입니다.
+                    {motorDisabled
+                      ? '진동 없이 31초 동안 측정합니다.'
+                      : '3–7초, 10–14초, 17–21초, 24–28초에 같은 설정으로 진동합니다.'}{' '}
+                    준비 시간은 측정 시간과 별도입니다.
                   </Text>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
                     오른손 엄지·검지를 양옆 중앙에 두고 접촉을 유지하세요. 전완은 편하게 지지하고
@@ -284,7 +342,7 @@ export default function PinchDemoScreen() {
                   },
                 ]}
               />
-              {Platform.OS === 'android' && (
+              {(Platform.OS === 'android' || Platform.OS === 'ios') && (
                 <>
                   <Text style={[styles.label, { color: colors.text }]}>진동 방식</Text>
                   <SetupChoices
@@ -292,20 +350,37 @@ export default function PinchDemoScreen() {
                     options={[
                       { value: 'standard', label: '기본 방식' },
                       { value: 'waveform_once', label: '파형 1회' },
+                      { value: 'off', label: '진동 끄기' },
                     ]}
-                    value={flow.androidVibrationPreference}
-                    onChange={flow.setAndroidVibrationPreference}
+                    value={vibrationPreference}
+                    onChange={(value) => {
+                      setTested(false);
+                      setFelt(null);
+                      flow.setVibrationEnabled(value !== 'off');
+                      if (value !== 'off') {
+                        if (Platform.OS === 'ios') flow.setIOSVibrationPreference(value);
+                        else flow.setAndroidVibrationPreference(value);
+                      }
+                    }}
                     colors={colors}
                     disabled={flow.busy || flow.testing}
                   />
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    감지 모델: {flow.detectedModel || '확인 불가'} · {androidVibrationStatus}
+                    {Platform.OS === 'android' &&
+                      `감지 모델: ${flow.detectedModel || '확인 불가'} · `}
+                    {vibrationStatus}
                   </Text>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    {flow.androidVibrationPreference === 'waveform_once'
-                      ? '휴지 없이 연결한 25초 파형을 한 번 재생합니다. 측정 3–28초에 진동합니다.'
-                      : '기본 방식으로 먼저 측정해 주세요. 진동이 중간에 끊기면 ‘파형 1회’를 선택해 다시 측정해 주세요.'}
+                    {motorDisabled
+                      ? '진동 시험 없이 바로 시작할 수 있습니다. 동작 안내와 센서 수집은 유지하고, JSON에 진동 OFF를 기록합니다.'
+                      : '각 ON 구간에 같은 설정으로 4초씩 진동합니다. ON이 시작되어도 집는 힘을 바꾸지 마세요.'}
                   </Text>
+                  {Platform.OS === 'ios' && !motorDisabled && (
+                    <Text style={[styles.small, { color: colors.secondaryText }]}>
+                      이번 짝 측정에서는 기본 방식과 파형 1회 모두 동일한 4초 연속 진동을 네 번
+                      재생합니다.
+                    </Text>
+                  )}
                 </>
               )}
               <Text style={[styles.small, { color: colors.secondaryText }]}>
@@ -317,18 +392,20 @@ export default function PinchDemoScreen() {
                       ? '가속도계를 사용할 수 없습니다. 실제 iPhone 또는 Android 휴대폰에서 열어 주세요.'
                       : `가속도계 사용 가능 · 자이로 ${flow.gyroAccess.available && flow.gyroAccess.permission !== 'denied' ? '사용 가능' : '사용 불가 또는 확인 중 (가속도 측정 가능)'}`}
               </Text>
-              <ActionButton
-                title={flow.testing ? '진동 시험 중…' : '진동 시험'}
-                colors={colors}
-                variant="secondary"
-                disabled={!flow.supportsLive || flow.testing || flow.busy}
-                onPress={() => {
-                  setTested(true);
-                  setFelt(null);
-                  flow.testVibration();
-                }}
-              />
-              {tested && !flow.testing && (
+              {!motorDisabled && (
+                <ActionButton
+                  title={flow.testing ? '진동 시험 중…' : '진동 시험'}
+                  colors={colors}
+                  variant="secondary"
+                  disabled={!flow.supportsLive || flow.testing || flow.busy}
+                  onPress={() => {
+                    setTested(true);
+                    setFelt(null);
+                    flow.testVibration();
+                  }}
+                />
+              )}
+              {!motorDisabled && tested && !flow.testing && (
                 <>
                   <Text style={[styles.body, { color: colors.text }]}>진동이 느껴졌나요?</Text>
                   <View style={styles.choices}>
@@ -353,6 +430,9 @@ export default function PinchDemoScreen() {
                 <Text style={[styles.small, { color: colors.secondaryText }]}>
                   {describeMeasurementSetup(createMeasurementSetup(environment))}
                 </Text>
+                <Text style={[styles.small, { color: colors.secondaryText }]}>
+                  {vibrationStatus}
+                </Text>
               </View>
               <ActionButton
                 title="측정 시작"
@@ -360,7 +440,7 @@ export default function PinchDemoScreen() {
                 disabled={
                   !flow.supportsLive ||
                   flow.sensor !== 'available' ||
-                  felt !== true ||
+                  (!motorDisabled && felt !== true) ||
                   !participantName.trim() ||
                   flow.testing ||
                   flow.busy
@@ -371,7 +451,7 @@ export default function PinchDemoScreen() {
                   void flow.start(environment, device, participantName);
                 }}
               />
-              {felt !== true && flow.supportsLive && (
+              {!motorDisabled && felt !== true && flow.supportsLive && (
                 <Text style={[styles.small, { color: colors.secondaryText }]}>
                   진동 시험 후 ‘네, 느껴졌어요’를 선택해 주세요.
                 </Text>
@@ -419,13 +499,21 @@ export default function PinchDemoScreen() {
           {recording && (
             <>
               <Text style={[styles.action, { color: colors.primary }]}>
-                {phase && elapsed - phase.actual_start_ms! < phaseSettle(protocol, phase)
-                  ? phase.target_level === 'off'
-                    ? '그대로 유지'
-                    : phase.phase_id === protocol.reference_phase_id
-                      ? '진동 안정화'
-                      : '힘 바꾸기'
-                  : '그대로 유지'}{' '}
+                {pairedMode
+                  ? motorDisabled
+                    ? '진동 OFF · 안내한 힘으로 유지'
+                    : phase?.motor_on
+                      ? '같은 힘 유지 · 진동 ON'
+                      : '진동 OFF · 안내한 힘으로 유지'
+                  : phase && elapsed - phase.actual_start_ms! < phaseSettle(protocol, phase)
+                    ? phase.target_level === 'off'
+                      ? '그대로 유지'
+                      : phase.phase_id === protocol.reference_phase_id
+                        ? motorDisabled
+                          ? '기준 자세 유지'
+                          : '진동 안정화'
+                        : '힘 바꾸기'
+                    : '그대로 유지'}{' '}
                 · {Math.max(0, Math.ceil(((phase?.planned_end_ms ?? duration) - elapsed) / 1000))}초
               </Text>
               <Text style={[styles.body, { color: colors.secondaryText }]}>
@@ -471,33 +559,39 @@ export default function PinchDemoScreen() {
                   서로 다른 집기 강도는 구간별로 비교합니다.
                 </Text>
               )}
-              {result && (
-                <View style={[styles.setupSummary, { backgroundColor: colors.surfaceMuted }]}>
-                  <Text style={[styles.label, { color: colors.text }]}>기록된 측정 환경</Text>
-                  <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    측정자: {session.session.participant_name || '미기록'}
-                  </Text>
-                  <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    {describeMeasurementSetup(session.setup)}
-                  </Text>
-                  {!!session.setup.note && (
-                    <Text style={[styles.small, { color: colors.secondaryText }]}>
-                      {session.setup.note}
-                    </Text>
-                  )}
-                </View>
+              {usesBackgroundCorrection(session) && (
+                <BackgroundCard session={session} colors={colors} />
               )}
-              <FrameCard
-                session={session}
-                frame={selected}
-                colors={colors}
-                recording={recording}
-                showAxes={details}
-              />
+              {pairedMode && !motorDisabled && result && (
+                <PairedReductionCharts
+                  session={session}
+                  colors={colors}
+                  cursor={selected}
+                  onSelect={setSelectedId}
+                />
+              )}
+              {pairedMode ? (
+                <PairedResults
+                  session={session}
+                  colors={colors}
+                  cursor={selected}
+                  onSelect={result ? setSelectedId : undefined}
+                />
+              ) : (
+                <FrameCard
+                  session={session}
+                  frame={selected}
+                  colors={colors}
+                  recording={recording}
+                  showAxes={details}
+                />
+              )}
               {result && (
                 <>
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    그래프를 누르거나 드래그하면 세 그래프와 아래 상세가 같은 분석 창을 표시합니다.
+                    {pairedMode
+                      ? '그래프를 누르거나 드래그해 원하는 시점을 볼 수 있습니다. 손 동작을 누르면 해당 구간 끝으로 이동합니다.'
+                      : '그래프를 누르거나 드래그하면 전체 변동 숫자와 그래프 커서가 같은 분석 창을 표시합니다.'}
                   </Text>
                   <View style={styles.choices}>
                     <ActionButton
@@ -521,6 +615,9 @@ export default function PinchDemoScreen() {
                   </View>
                 </>
               )}
+              {pairedMode && !motorDisabled && recording && (
+                <PairedReductionCharts session={session} colors={colors} cursor={selected} />
+              )}
               <DampingCharts
                 session={session}
                 colors={colors}
@@ -532,17 +629,20 @@ export default function PinchDemoScreen() {
               <Text style={[styles.small, { color: colors.secondaryText }]}>
                 {session.summary.quality_notes.length
                   ? reasons(session.summary.quality_notes)
-                  : '진동 발생 시각은 하드웨어에서 확인하지 않습니다.'}
+                  : motorDisabled
+                    ? '진동 OFF 대조 측정 · 같은 힘에서의 움직임을 기록했습니다.'
+                    : '진동 발생 시각은 하드웨어에서 확인하지 않습니다.'}
               </Text>
               {result && (
                 <>
                   <Text accessibilityRole="header" style={[styles.section, { color: colors.text }]}>
                     구간별 요약
                   </Text>
-                  <PhaseTable session={session} colors={colors} />
+                  {!pairedMode && <PhaseTable session={session} colors={colors} />}
                   <Text style={[styles.small, { color: colors.secondaryText }]}>
-                    안정 구간 안에 완전히 포함되는 2초 창만 요약합니다. 유효 창은 독립 실험 횟수가
-                    아닙니다. 메인 기준 A₀는 처음 기준 접촉 구간으로 고정됩니다.
+                    {pairedMode
+                      ? '각 단계의 두 구간에서 마지막 2초씩 사용합니다.'
+                      : '안정 구간 안에 완전히 포함되는 2초 창만 요약합니다. 메인 기준 A₀는 처음 기준 접촉 구간으로 고정됩니다.'}
                   </Text>
                   {(['phone_moved', 'extra_contact'] as const).map((field) => (
                     <View key={field} style={styles.group}>
@@ -573,11 +673,48 @@ export default function PinchDemoScreen() {
                     style={[styles.disclosure, { borderColor: colors.border }]}
                   >
                     <Text style={[styles.label, { color: colors.text }]}>
-                      원본·측정 상세 {details ? '접기 −' : '보기 +'}
+                      {pairedMode ? 'OFF/ON 비교·원본 상세' : '원본·측정 상세'}{' '}
+                      {details ? '접기 −' : '보기 +'}
                     </Text>
                   </Pressable>
                   {details && (
                     <>
+                      {result && (
+                        <View
+                          style={[styles.setupSummary, { backgroundColor: colors.surfaceMuted }]}
+                        >
+                          <Text style={[styles.label, { color: colors.text }]}>
+                            기록된 측정 환경
+                          </Text>
+                          <Text style={[styles.small, { color: colors.secondaryText }]}>
+                            측정자: {session.session.participant_name || '미기록'}
+                          </Text>
+                          <Text style={[styles.small, { color: colors.secondaryText }]}>
+                            {describeMeasurementSetup(session.setup)}
+                          </Text>
+                          {session.vibration.ios_pattern && (
+                            <Text style={[styles.small, { color: colors.secondaryText }]}>
+                              진동 방식:{' '}
+                              {session.vibration.ios_pattern.mode === 'waveform_once'
+                                ? '파형 1회'
+                                : session.vibration.ios_pattern.mode === 'paired'
+                                  ? 'OFF/ON 4쌍'
+                                  : '기본 방식'}
+                            </Text>
+                          )}
+                          {motorDisabled && (
+                            <Text style={[styles.small, { color: colors.secondaryText }]}>
+                              진동 방식: 진동 OFF · 대조 측정
+                            </Text>
+                          )}
+                          {!!session.setup.note && (
+                            <Text style={[styles.small, { color: colors.secondaryText }]}>
+                              {session.setup.note}
+                            </Text>
+                          )}
+                        </View>
+                      )}
+                      {pairedMode && <PairedDetails session={session} colors={colors} />}
                       <Text style={[styles.small, { color: colors.secondaryText }]}>
                         원본은 축별 전체 표본을 파일에 보존합니다. 그래프의 표본 축소는 화면에만
                         적용됩니다.
@@ -671,6 +808,39 @@ export default function PinchDemoScreen() {
   );
 }
 
+function BackgroundCard({ session, colors }: { session: DampingSession; colors: ThemeColors }) {
+  const b = session.background;
+  const status = b?.comparison_status ?? 'pending';
+  const labels = {
+    pending: '배경·기준 수집 중',
+    provisional: '보정값 계산 중 · 종료 후 배경 확인 예정',
+    valid: '전후 배경 확인 완료',
+    invalid: '배경 보정 비교 보류',
+  };
+  return (
+    <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+      <Text style={[styles.label, { color: colors.text }]}>과거 기록 · 배경 진동 보정</Text>
+      <Text style={[styles.body, { color: status === 'invalid' ? colors.danger : colors.primary }]}>
+        {labels[status]}
+      </Text>
+      <Text style={[styles.small, { color: colors.secondaryText }]}>
+        초기 OFF {mg(b?.accel_ac_rms_g)} mg · 종료 후 OFF {mg(b?.post_off_rms_g)} mg
+        {'\n'}배경 안정성 CV {fmt(b?.stability_cv)} · 종료 후/초기 {fmt(b?.post_to_pre_rms_ratio)}배
+      </Text>
+      {b && status === 'invalid' && (
+        <Text style={[styles.small, { color: colors.danger }]}>
+          {reasons(b.comparison_reasons)}
+          {'\n'}계산 가능한 참고 곡선은 표시하고, 최종 구간 비교에서 제외합니다.
+        </Text>
+      )}
+      <Text style={[styles.small, { color: colors.secondaryText }]}>
+        초기 OFF의 제곱 평균을 빼서 보정합니다. 배경이 측정 내내 같다는 가정의 추정값이며, 집는 중
+        새로 생기는 변동까지 제거하지는 못합니다. 원본값도 함께 저장합니다.
+      </Text>
+    </View>
+  );
+}
+
 function FrameCard({
   session,
   frame,
@@ -685,7 +855,21 @@ function FrameCard({
   showAxes: boolean;
 }) {
   const phase = session.phases.find((p) => p.phase_id === frame?.phase_id_at_end);
-  const b = session.baseline.accel_ac_rms_g;
+  const corrected = usesBackgroundCorrection(session);
+  const b = displayedBaseline(session);
+  const a = displayedAcceleration(session, frame);
+  const d = displayedReduction(session, frame);
+  const referenceOnly =
+    corrected && d !== null && frame?.background_corrected?.reduction_pct == null;
+  const noValueLabel = !frame
+    ? '분석창 준비 중'
+    : !frame.accel.valid
+      ? '센서 품질 미달'
+      : frame.context === 'motor_off'
+        ? '진동 OFF'
+        : frame.background_corrected?.status === 'within_background'
+          ? '배경 수준'
+          : '보정 계산 보류';
   const reference = session.phases.find((p) => p.phase_id === session.config.reference_phase_id)!;
   const collecting =
     !reference.completed &&
@@ -701,13 +885,36 @@ function FrameCard({
         : '연속 진동 예약 구간';
   return (
     <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-      <Text style={[styles.label, { color: colors.text }]}>기준 대비 진동 신호 감소율 (%)</Text>
+      <Text style={[styles.label, { color: colors.text }]}>
+        {session.config.vibration_enabled === false
+          ? '진동 OFF · 기준 대비 감소율 (%)'
+          : corrected
+            ? '배경 보정 후 기준 대비 감소율 (%)'
+            : '진동 ON 접촉 기준 대비 감소율 (%)'}
+      </Text>
       <Text style={[styles.small, { color: colors.secondaryText }]}>
         가속도 변동 기준 · 양수는 감소, 음수는 증가
+        {corrected ? '\n전환 중에도 참고값을 표시하고, 구간 요약에는 안정 구간만 사용합니다.' : ''}
       </Text>
       <Text style={[styles.value, { color: colors.primary }]}>
-        {collecting && recording ? '기준 수집 중' : percent(frame?.accel.reduction_pct)}
+        {collecting && recording
+          ? corrected
+            ? '배경·기준 수집 중'
+            : '접촉 기준 수집 중'
+          : corrected && d === null
+            ? noValueLabel
+            : percent(d)}
       </Text>
+      {referenceOnly && (
+        <Text style={[styles.small, { color: colors.secondaryText }]}>
+          참고값 · {reasons(frame?.background_corrected?.reduction_reasons ?? [])}
+        </Text>
+      )}
+      {corrected && frame && d === null && !collecting && (
+        <Text style={[styles.small, { color: colors.secondaryText }]}>
+          {reasons(frame.background_corrected?.reduction_reasons ?? [])}
+        </Text>
+      )}
       {!collecting && b === null && (
         <Text style={[styles.small, { color: colors.danger }]}>
           기준을 만들지 못했습니다. 자세와 수신 상태를 확인한 뒤 다시 측정해 주세요.
@@ -719,15 +926,23 @@ function FrameCard({
           : '최근 2초의 분석 창 준비 중'}
       </Text>
       <Text style={[styles.body, { color: colors.acceleration }]}>
-        A {mg(frame?.accel.ac_rms_g)} mg / A₀ {mg(b)} mg
+        {corrected ? '보정 A' : 'A'} {mg(a)} mg / {corrected ? '보정 A₀' : 'A₀'} {mg(b)} mg
       </Text>
-      <Text style={[styles.body, { color: colors.angularVelocity }]}>
-        Ω {fmt(frame?.gyro.rms_magnitude_rad_s, 4)} rad/s
-      </Text>
-      {frame?.reduction_valid && (
+      {corrected && (
         <Text style={[styles.small, { color: colors.secondaryText }]}>
-          계산: (1 − {mg(frame.accel.ac_rms_g)} ÷ {mg(b)}) × 100 ≈{' '}
-          {percent(frame.accel.reduction_pct)} (표시값 반올림)
+          보정 전 A {mg(frame?.accel.ac_rms_g)} mg · 초기 배경{' '}
+          {mg(session.background?.accel_ac_rms_g)} mg
+          {frame?.background_corrected?.status === 'within_background'
+            ? '\n초기 배경 수준입니다. 0에 가까운 보정값은 완전 감쇠를 뜻하지 않습니다.'
+            : ''}
+        </Text>
+      )}
+      <Text style={[styles.body, { color: colors.angularVelocity }]}>
+        Ω {fmt(frame?.gyro.rms_magnitude_rad_s, 4)} rad/s {corrected ? '· 배경 보정 전' : ''}
+      </Text>
+      {d !== null && (
+        <Text style={[styles.small, { color: colors.secondaryText }]}>
+          계산: (1 − {mg(a)} ÷ {mg(b)}) × 100 ≈ {percent(d)} (표시값 반올림)
         </Text>
       )}
       {frame && (
@@ -757,8 +972,10 @@ function FrameCard({
       )}
       {session.baseline.available_at_ms !== null && (
         <Text style={[styles.small, { color: colors.secondaryText }]}>
-          기준 확정 후 앞 구간도 같은 A₀로 재계산했습니다. 같은 커서는 같은 수신 시간창이며 센서의
-          하드웨어 동기화를 뜻하지 않습니다.
+          {corrected
+            ? '초기 배경과 보정 A₀를 고정하여 재계산했습니다. '
+            : '기준 확정 후 앞 구간도 같은 A₀로 재계산했습니다. '}
+          같은 커서는 같은 수신 시간창이며 센서의 하드웨어 동기화를 뜻하지 않습니다.
         </Text>
       )}
     </View>
@@ -782,14 +999,16 @@ function QualityLine({
   );
 }
 function PhaseTable({ session, colors }: { session: DampingSession; colors: ThemeColors }) {
+  const corrected = usesBackgroundCorrection(session);
   return (
     <ScrollView horizontal accessibilityLabel="구간 요약 표, 가로로 스크롤 가능">
       <View style={[styles.table, { borderColor: colors.border }]}>
         <View style={[styles.tableRow, { backgroundColor: colors.accentSoft }]}>
           {[
             '구간',
-            'D 중앙값 · %',
-            'A 중앙값 · mg',
+            corrected ? '보정 D 중앙값 · %' : 'D 중앙값 · %',
+            corrected ? '보정 A 중앙값 · mg' : 'A 중앙값 · mg',
+            ...(corrected ? ['보정 전 A · mg'] : []),
             'Ω 중앙값 · rad/s',
             '유효/예정 창 A·Ω',
             '상태',
@@ -803,20 +1022,22 @@ function PhaseTable({ session, colors }: { session: DampingSession; colors: Them
           const p = session.phases.find((p) => p.phase_id === s.phase_id)!;
           const a = s.accel_ac_rms_g,
             g = s.gyro_rms_magnitude_rad_s;
+          const d = corrected ? s.background_corrected_reduction_pct : s.accel_reduction_pct;
           const cells = [
             phaseLabel(p),
-            percent(s.accel_reduction_pct.median),
-            mg(a.median),
+            percent(d?.median),
+            mg(corrected ? s.background_corrected_accel_ac_rms_g?.median : a.median),
+            ...(corrected ? [mg(a.median)] : []),
             fmt(g.median, 4),
             `${a.valid_frames}/${a.expected_frames} · ${g.valid_frames}/${g.expected_frames}`,
             !p.completed
               ? '미완료'
               : !a.valid
                 ? '가속도 부족'
-                : !s.accel_reduction_pct.valid
-                  ? '기준 없음'
-                  : p.target_level === 'off'
-                    ? '진동 꺼짐'
+                : p.target_level === 'off'
+                  ? '진동 꺼짐'
+                  : !d?.valid
+                    ? reasons(d?.reasons ?? ['baseline_unavailable'])
                     : p.target_level === 'settle'
                       ? '준비'
                       : p.phase_id === session.config.reference_phase_id

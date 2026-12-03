@@ -12,6 +12,12 @@ export type AndroidWaveform = {
   segment_ms: 8000;
   pause_ms: 0;
 };
+export type IOSVibrationPreference = 'standard' | 'waveform_once';
+export type IOSHapticPattern = {
+  mode: IOSVibrationPreference | 'paired';
+  /** Times relative to the native pattern start, not the measurement start. */
+  events: { relative_time_ms: number; duration_ms: number }[];
+};
 export type DampingPhase = {
   phase_id: string;
   target_level: 'off' | 'settle' | 'contact' | 'low' | 'medium' | 'higher' | 'pinch';
@@ -24,6 +30,9 @@ export type DampingPhase = {
   summary_start_ms: number | null;
   summary_end_ms: number | null;
   completed: boolean;
+  /** For paired protocols, force level and motor state are independent. */
+  motor_on?: boolean;
+  pair_id?: string;
 };
 export type DampingConfig = {
   protocol_version: string;
@@ -34,11 +43,24 @@ export type DampingConfig = {
   duration_ms?: number;
   vibration_start_ms: number;
   vibration_end_ms: number;
+  /** False for a motor-off control run. Missing in historical records means enabled. */
+  vibration_enabled?: boolean;
   vibration_mode:
     'ios_pulsed' | 'ios_continuous' | 'ios_core_haptics_continuous' | 'android_continuous';
   vibration_duration_ms?: number;
+  vibration_windows?: { start_ms: number; end_ms: number }[];
+  periodic_analysis?: {
+    method: 'floating_mean_sinusoid_least_squares_v1';
+    search_min_hz: number;
+    search_max_hz: number;
+    search_step_hz: number;
+    refine_step_hz: number;
+    /** No amplitude-ratio or significance cutoff hides calculable values. */
+    comparison_policy: 'report_signed_change' | 'matched_off_power_difference';
+  };
   haptic_intensity?: number;
-  haptic_sharpness?: number;
+  /** null omits the Core Haptics sharpness parameter; historical records retain their value. */
+  haptic_sharpness?: number | null;
   haptic_settings_id?: string;
   ios_pulse_interval_ms: number | null;
   ios_pulse_tail_guard_ms: number | null;
@@ -58,6 +80,9 @@ export type DampingConfig = {
   numeric_epsilon_g: number;
   weak_response_ratio_note: number;
   baseline_cv_note: number;
+  /** Present in background-corrected analysis v2; heuristic quality limits, not confidence levels. */
+  background_cv_limit?: number;
+  background_drift_ratio_limit?: number;
   reference_phase_id: string;
   off_pre_phase_id: string;
   off_post_phase_id: string;
@@ -109,6 +134,45 @@ export type FeatureFrame = {
   reduction_reasons: string[];
   context: 'motor_off' | 'motor_settle' | 'phase_transition' | 'steady';
   summary_eligible: boolean;
+  /** Separate from the original, uncorrected accel fields for historical comparability. */
+  background_corrected?: BackgroundEstimate;
+};
+export type BackgroundEstimate = {
+  excess_power_g2: number | null;
+  accel_ac_rms_g: number | null;
+  status: 'above_background' | 'within_background' | 'background_unavailable' | 'sensor_invalid';
+  /** Calculable observation for live/chart display, including transition windows. */
+  estimated_reduction_pct: number | null;
+  /** Accepted for stable-phase comparison; exclusion reasons never erase the estimate. */
+  reduction_pct: number | null;
+  reduction_reasons: string[];
+};
+export type BackgroundAnalysis = {
+  method: 'initial_off_power_subtraction_v1';
+  assumptions: ['stationary_background', 'uncorrelated_background_and_signal'];
+  source_phase_id: string;
+  source_start_ms: number | null;
+  source_end_ms: number | null;
+  available_at_ms: number | null;
+  frame_ids: number[];
+  valid: boolean;
+  reasons: string[];
+  power_g2: number | null;
+  accel_ac_rms_g: number | null;
+  window_rms_range_g: [number, number] | null;
+  /** Non-overlapping 0.5 s blocks assess background stability; no spectral claims. */
+  stability_block_rms_g: number[];
+  stability_cv: number | null;
+  reference_corrected_rms_g: number | null;
+  reference_valid: boolean;
+  reference_reasons: string[];
+  post_off_rms_g: number | null;
+  post_frame_ids: number[];
+  post_stability_block_rms_g: number[];
+  post_stability_cv: number | null;
+  post_to_pre_rms_ratio: number | null;
+  comparison_status: 'pending' | 'provisional' | 'valid' | 'invalid';
+  comparison_reasons: string[];
 };
 export type Distribution = {
   median: number | null;
@@ -124,6 +188,8 @@ export type PhaseSummary = {
   accel_ac_rms_g: Distribution;
   accel_reduction_pct: Distribution;
   gyro_rms_magnitude_rad_s: Distribution;
+  background_corrected_accel_ac_rms_g?: Distribution;
+  background_corrected_reduction_pct?: Distribution;
 };
 export type DampingEvent = {
   type: string;
@@ -134,10 +200,10 @@ export type DampingEvent = {
   detail: string | null;
 };
 export type DampingSession = {
-  schema_version: '3.0' | '4.0';
+  schema_version: '3.0' | '4.0' | '5.0';
   protocol_version: string;
   analysis_version: string;
-  metric_scope: 'observed_acceleration_variation';
+  metric_scope: 'observed_acceleration_variation' | 'paired_periodic_component_comparison';
   motor_isolation: 'not_established';
   data_origin: 'live' | 'replay' | 'synthetic_test';
   source_session_id?: string;
@@ -169,10 +235,12 @@ export type DampingSession = {
   setup: import('./setup').DampingSetup;
   config: DampingConfig;
   vibration: {
-    api: 'ReactNative.Vibration' | 'CoreHaptics';
+    api: 'ReactNative.Vibration' | 'CoreHaptics' | 'none';
     /** Historical re-request experiment; new measurements never populate this. */
     android_renewal?: AndroidVibrationRenewal;
     android_waveform?: AndroidWaveform;
+    /** Requested finite Core Haptics pattern; absent in historical records. */
+    ios_pattern?: IOSHapticPattern;
     duration_ms?: number | null;
     duration_s?: number | null;
     event_type?: 'hapticContinuous' | 'android_continuous';
@@ -195,6 +263,18 @@ export type DampingSession = {
     start_succeeded: boolean | null;
     stop_succeeded: boolean | null;
     hardware_onset_verified: false;
+    requests?: {
+      index: number;
+      planned_start_ms: number;
+      planned_end_ms: number;
+      start_request_ms: number;
+      end_ms: number;
+      duration_ms: number;
+      pattern: number | number[];
+      start_succeeded: boolean;
+      stop_request_ms: number | null;
+      stop_succeeded: boolean | null;
+    }[];
   };
   phases: DampingPhase[];
   events: DampingEvent[];
@@ -214,6 +294,8 @@ export type DampingSession = {
     reasons: string[];
   };
   features: FeatureFrame[];
+  background?: BackgroundAnalysis;
+  paired?: PairedAnalysis;
   summary: {
     phases: PhaseSummary[];
     off_pre: PhaseSummary | null;
@@ -244,6 +326,8 @@ export type HapticReceipt = {
   native_response_ms: number;
   native_scheduled_start_ms: number;
   native_scheduled_end_ms: number;
+  /** Pattern actually accepted by native API v3. */
+  ios_pattern?: IOSHapticPattern;
 };
 export type HapticEvent = {
   playback_id: string;
@@ -256,5 +340,63 @@ export type HapticSchedule = {
   delay_ms: number;
   duration_ms: number;
   intensity: number;
-  sharpness: number;
+  sharpness: number | null;
+  playback_mode?: IOSVibrationPreference;
+  paired?: boolean;
+};
+
+export type PairedWindow = {
+  start_ms: number;
+  end_ms: number;
+  sample_ids: number[];
+  status: 'pending' | 'valid' | 'invalid';
+  reasons: string[];
+  quality: SensorQuality | null;
+  /** Mean-removed three-axis RMS, including nonperiodic motion. Units follow the sensor. */
+  ac_rms: number | null;
+  periodic_rms: number | null;
+  residual_rms: number | null;
+  explained_power_fraction: number | null;
+};
+export type PairedSensorResult = {
+  off: PairedWindow;
+  on: PairedWindow;
+  /** Signed amplitude difference for inspecting the measured pair. */
+  periodic_difference: number | null;
+  /** v2: ON² − OFF² at the selected frequency, in squared sensor units. */
+  periodic_power_difference?: number | null;
+  /** v2: square root of nonnegative excess power, in the original sensor units. */
+  estimated_periodic_rms?: number | null;
+  on_off_ratio: number | null;
+  comparison: 'pending' | 'on_higher' | 'on_lower' | 'equal' | 'unavailable' | 'motor_disabled';
+  reduction_pct: number | null;
+  reasons: string[];
+};
+export type PairedAnalysis = {
+  method: 'floating_mean_sinusoid_least_squares_v1';
+  time_basis: 'session_receive_ms_with_native_sample_intervals';
+  frequency_scope: 'observed_sensor_frequency_not_verified_motor_frequency';
+  comparison_policy: NonNullable<DampingConfig['periodic_analysis']>['comparison_policy'];
+  references: Record<
+    SensorName,
+    {
+      frequency_hz: number | null;
+      baseline_periodic_rms: number | null;
+      baseline_estimated_periodic_rms?: number | null;
+      source_start_ms: number;
+      source_end_ms: number;
+      search_range_hz: [number, number] | null;
+      explained_power_fraction: number | null;
+      status: 'pending' | 'valid' | 'invalid';
+      reasons: string[];
+    }
+  >;
+  pairs: {
+    pair_id: string;
+    label: string;
+    off_phase_id: string;
+    on_phase_id: string;
+    sensors: Record<SensorName, PairedSensorResult>;
+  }[];
+  release: Record<SensorName, PairedWindow>;
 };

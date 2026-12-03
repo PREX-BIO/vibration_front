@@ -1,9 +1,22 @@
 import { useMemo, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import Svg, { Line, Path, Rect, Text as SvgText } from 'react-native-svg';
-import { phaseLabel, vibrationInterval } from '@/config/dampingProtocol';
+import Svg, { Circle, G, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
+import { phaseLabel, vibrationIntervals, isPairedProtocol } from '@/config/dampingProtocol';
 import type { ThemeColors } from '@/constants/theme';
-import { nearestFrame, plotSegments, type PlotPoint } from '@/lib/dampingChart';
+import {
+  nearestFrame,
+  pairedReductionMarks,
+  plotSegments,
+  reductionPlotPoints,
+  vibrationPlotBands,
+  type PairedReductionMark,
+  type PlotPoint,
+} from '@/lib/dampingChart';
+import {
+  displayedAcceleration,
+  displayedBaseline,
+  usesBackgroundCorrection,
+} from '@/lib/dampingSignal';
 import type { DampingSession, FeatureFrame, SensorName } from '@/types/damping';
 
 export function TimePlot({
@@ -13,10 +26,13 @@ export function TimePlot({
   colors,
   cursor,
   reference,
+  referenceLabel = '고정 기준 A₀',
   onSelect,
   maxGap = 100,
   raw = false,
   lineColor = colors.primary,
+  markers,
+  stageTicks,
 }: {
   title: string;
   points: PlotPoint[];
@@ -24,10 +40,13 @@ export function TimePlot({
   colors: ThemeColors;
   cursor?: FeatureFrame;
   reference?: number | null;
+  referenceLabel?: string;
   onSelect?: (ms: number) => void;
   maxGap?: number;
   raw?: boolean;
   lineColor?: string;
+  markers?: PairedReductionMark[];
+  stageTicks?: { time: number; label: string }[];
 }) {
   const [width, setWidth] = useState(342);
   const duration = Math.max(
@@ -37,10 +56,20 @@ export function TimePlot({
   );
   const left = 52,
     right = 350,
-    top = 14,
+    top = 30,
     bottom = 138;
   const x = (t: number) => left + (t / duration) * (right - left);
-  const values = points.flatMap((p) =>
+  const bands = vibrationPlotBands(session);
+  const seconds = (ms: number) => Number((ms / 1000).toFixed(1));
+  const ranges = bands
+    .filter((band) => band.on)
+    .map((band) => `${seconds(band.start)}–${seconds(band.end)}초`);
+  const motorDescription = ranges.length
+    ? `진동 ON ${ranges.join(', ')}. 나머지 기록 구간은 OFF.`
+    : bands.length
+      ? '기록 구간 전체 진동 OFF.'
+      : '';
+  const values = [...points, ...(markers ?? [])].flatMap((p) =>
     p.value !== null && Number.isFinite(p.value) ? [p.value] : [],
   );
   if (reference != null) values.push(reference);
@@ -51,13 +80,27 @@ export function TimePlot({
   high += span * 0.08;
   const y = (n: number) => bottom - ((n - low) / (high - low)) * (bottom - top);
   const segments = plotSegments(points, x, y, maxGap);
-  const select = (locationX: number) =>
-    onSelect?.(
-      Math.max(
-        0,
-        Math.min(duration, (((locationX / width) * 366 - left) / (right - left)) * duration),
-      ),
+  const select = (locationX: number) => {
+    // SVG centers the viewBox when the device and plot aspect ratios differ.
+    const scale = Math.min(width / 366, 178 / 170);
+    if (scale <= 0) return;
+    const svgX = (locationX - (width - 366 * scale) / 2) / scale;
+    onSelect?.(Math.max(0, Math.min(duration, ((svgX - left) / (right - left)) * duration)));
+  };
+  const selectedMark =
+    cursor &&
+    markers?.find(
+      (mark) => mark.startMs <= cursor.window_end_ms && cursor.window_end_ms <= mark.endMs,
     );
+  const boundaries = [...bands.map((band) => band.start), duration];
+  const showSwitchTimes =
+    session.session.status === 'completed' &&
+    bands.length > 1 &&
+    boundaries.every((t, i) => i === 0 || x(t) - x(boundaries[i - 1]) >= 25);
+  const tickTimes = showSwitchTimes
+    ? boundaries
+    : [0, duration / 4, duration / 2, (duration * 3) / 4, duration];
+  const ticks = stageTicks ?? tickTimes.map((time) => ({ time, label: `${seconds(time)}초` }));
   return (
     <View style={[styles.plot, { backgroundColor: colors.surface, borderColor: colors.border }]}>
       <Text style={[styles.label, { color: lineColor }]}>{title}</Text>
@@ -68,7 +111,7 @@ export function TimePlot({
         onResponderGrant={(e) => select(e.nativeEvent.locationX)}
         onResponderMove={(e) => select(e.nativeEvent.locationX)}
         accessibilityRole={onSelect ? 'adjustable' : 'image'}
-        accessibilityLabel={`${title}. ${onSelect ? '누르거나 드래그해 같은 시간창을 선택합니다.' : '시간에 따른 관측값.'}`}
+        accessibilityLabel={`${title}. ${motorDescription} ${onSelect ? '누르거나 드래그해 같은 시간창을 선택합니다.' : '시간에 따른 관측값.'}`}
         accessibilityActions={
           onSelect
             ? [
@@ -84,41 +127,41 @@ export function TimePlot({
         }
       >
         <Svg width="100%" height={178} viewBox="0 0 366 170" pointerEvents="none">
-          {session.phases
-            .filter((p) => p.actual_start_ms !== null)
-            .map((p) => (
-              <Rect
-                key={p.phase_id}
-                x={x(p.actual_start_ms!)}
-                y={top}
-                width={Math.max(
-                  0,
-                  x(p.actual_end_ms ?? session.session.actual_duration_ms) - x(p.actual_start_ms!),
+          {bands.map((band) => {
+            const startX = x(band.start),
+              bandWidth = x(band.end) - startX;
+            return (
+              <G key={band.start}>
+                <Rect
+                  x={startX}
+                  y={2}
+                  width={bandWidth}
+                  height={bottom - 2}
+                  fill={band.on ? colors.vibrationOnBackground : colors.surfaceMuted}
+                />
+                <Line
+                  x1={startX}
+                  x2={startX}
+                  y1={2}
+                  y2={bottom}
+                  stroke={colors.border}
+                  strokeWidth={0.8}
+                />
+                {bandWidth >= 23 && (
+                  <SvgText
+                    x={startX + bandWidth / 2}
+                    y={14}
+                    textAnchor="middle"
+                    fontSize={10}
+                    fontWeight="bold"
+                    fill={band.on ? colors.primary : colors.secondaryText}
+                  >
+                    {band.on ? 'ON' : 'OFF'}
+                  </SvgText>
                 )}
-                height={bottom - top}
-                fill={
-                  p.target_level === 'off'
-                    ? colors.surfaceMuted
-                    : p.target_level === 'contact'
-                      ? colors.surface
-                      : colors.accentSoft
-                }
-                opacity={0.6}
-              />
-            ))}
-          {session.phases
-            .filter((p) => p.actual_start_ms !== null)
-            .map((p) => (
-              <Line
-                key={`b-${p.phase_id}`}
-                x1={x(p.actual_start_ms!)}
-                x2={x(p.actual_start_ms!)}
-                y1={top}
-                y2={bottom}
-                stroke={colors.border}
-                strokeWidth={0.6}
-              />
-            ))}
+              </G>
+            );
+          })}
           {[low, (low + high) / 2, high].map((tick, i) => (
             <ViewTick key={i} value={tick} x={left} y={y(tick)} colors={colors} />
           ))}
@@ -155,12 +198,12 @@ export function TimePlot({
               />
               <SvgText
                 x={right}
-                y={Math.max(12, y(reference) - 4)}
+                y={Math.max(26, y(reference) - 4)}
                 fill={colors.danger}
                 textAnchor="end"
                 fontSize={11}
               >
-                고정 기준 A₀
+                {referenceLabel}
               </SvgText>
             </>
           )}
@@ -196,7 +239,39 @@ export function TimePlot({
             stroke={colors.danger}
             strokeWidth={1}
           />
-          {[0, duration / 4, duration / 2, (duration * 3) / 4, duration].map((t) => (
+          {markers?.map((point) =>
+            point.value !== null && Number.isFinite(point.value) ? (
+              <G key={point.endMs}>
+                <Line
+                  x1={x(point.startMs)}
+                  x2={x(point.endMs)}
+                  y1={y(point.value)}
+                  y2={y(point.value)}
+                  stroke={lineColor}
+                  strokeWidth={2}
+                />
+                <Circle
+                  cx={x(point.endMs)}
+                  cy={y(point.value)}
+                  r={4}
+                  fill={colors.surface}
+                  stroke={lineColor}
+                  strokeWidth={2}
+                />
+                <SvgText
+                  x={x(point.endMs)}
+                  y={Math.max(26, y(point.value) - 9)}
+                  fill={lineColor}
+                  fontSize={12}
+                  fontWeight="bold"
+                  textAnchor="middle"
+                >
+                  {`${Number(point.value.toPrecision(4))}%`}
+                </SvgText>
+              </G>
+            ) : null,
+          )}
+          {ticks.map(({ time: t, label }) => (
             <SvgText
               key={t}
               x={x(t)}
@@ -205,14 +280,21 @@ export function TimePlot({
               fontSize={11}
               textAnchor="middle"
             >
-              {(t / 1000).toFixed(t % 1000 ? 1 : 0)}초
+              {label}
             </SvgText>
           ))}
         </Svg>
       </View>
+      {onSelect && markers && cursor && (
+        <Text style={[styles.small, { color: colors.text }]}>
+          {selectedMark
+            ? `${seconds(selectedMark.startMs)}–${seconds(selectedMark.endMs)}초 · 감쇠율 ${selectedMark.value == null ? '—' : `${Number(selectedMark.value.toFixed(2))}%`}`
+            : `${seconds(cursor.window_end_ms)}초 · 감쇠율 분석 구간 밖`}
+        </Text>
+      )}
       {!values.length && (
         <Text style={[styles.small, { color: colors.secondaryText }]}>
-          유효값 없음 · 누락은 선을 끊어 표시
+          {markers ? '표시할 단계별 감쇠율이 없습니다.' : '유효값 없음 · 누락은 선을 끊어 표시'}
         </Text>
       )}
     </View>
@@ -239,6 +321,51 @@ function ViewTick({
   );
 }
 
+export function PairedReductionCharts({
+  session,
+  colors,
+  cursor,
+  onSelect,
+}: {
+  session: DampingSession;
+  colors: ThemeColors;
+  cursor?: FeatureFrame;
+  onSelect?: (id: number) => void;
+}) {
+  const ticks = (session.paired?.pairs ?? []).map((pair, i) => {
+    const label = ['접촉', '약', '중', '강'][i];
+    const time = pair.sensors.accelerometer.on.end_ms;
+    return { time, label: `${label} ${time / 1000}초` };
+  });
+  const select = onSelect
+    ? (time: number) => {
+        const frame = nearestFrame(session.features, time);
+        if (frame) onSelect(frame.frame_id);
+      }
+    : undefined;
+  return (
+    <View style={styles.group}>
+      {(['accelerometer', 'gyroscope'] as const).map((sensor) => (
+        <TimePlot
+          key={sensor}
+          title={`${sensor === 'accelerometer' ? '가속도' : '각속도'} 감쇠율 (%) · 가벼운 접촉 기준`}
+          lineColor={sensor === 'accelerometer' ? colors.acceleration : colors.angularVelocity}
+          session={session}
+          colors={colors}
+          cursor={cursor}
+          onSelect={select}
+          points={[]}
+          markers={pairedReductionMarks(session, sensor)}
+          stageTicks={ticks}
+        />
+      ))}
+      <Text style={[styles.small, { color: colors.secondaryText }]}>
+        ─○의 선은 각 ON 구간의 마지막 2초, 원의 높이는 그 단계의 최종 감쇠율입니다.
+      </Text>
+    </View>
+  );
+}
+
 export function DampingCharts({
   session,
   colors,
@@ -252,6 +379,8 @@ export function DampingCharts({
   onSelect?: (id: number) => void;
   detail?: FeatureFrame[];
 }) {
+  const corrected = usesBackgroundCorrection(session);
+  const baseline = displayedBaseline(session);
   const select = onSelect
     ? (time: number) => {
         const frame = nearestFrame(session.features, time);
@@ -262,28 +391,55 @@ export function DampingCharts({
     frames.map((f) => ({ t: f.window_end_ms, value: read(f), context: f.context }));
   return (
     <View style={styles.group}>
+      {!isPairedProtocol(session.config) && (
+        <TimePlot
+          title={
+            session.config.vibration_enabled === false
+              ? '진동 OFF · 기준 대비 감소율 (%)'
+              : corrected
+                ? '배경 보정 후 기준 대비 감소율 (%) · 관측값'
+                : '진동 ON 접촉 기준 대비 감소율 (%)'
+          }
+          session={session}
+          colors={colors}
+          cursor={cursor}
+          onSelect={select}
+          points={reductionPlotPoints(session)}
+        />
+      )}
       <TimePlot
-        title="기준 대비 진동 신호 감소율 (%)"
-        session={session}
-        colors={colors}
-        cursor={cursor}
-        onSelect={select}
-        points={points((f) => f.accel.reduction_pct)}
-      />
-      <TimePlot
-        title="가속도 변동 A · mg (가속도 단위)"
+        title={corrected ? '배경 보정 가속도 A · mg' : '가속도 변동 A · mg (가속도 단위)'}
         lineColor={colors.acceleration}
         session={session}
         colors={colors}
         cursor={cursor}
         onSelect={select}
-        reference={
-          session.baseline.accel_ac_rms_g === null ? null : session.baseline.accel_ac_rms_g * 1000
-        }
-        points={points((f) => (f.accel.ac_rms_g === null ? null : f.accel.ac_rms_g * 1000))}
+        reference={baseline === null ? null : baseline * 1000}
+        referenceLabel={corrected ? '보정 기준 A₀' : '고정 기준 A₀'}
+        points={points((f) => {
+          const a = displayedAcceleration(session, f);
+          return a === null ? null : a * 1000;
+        })}
       />
+      {corrected && (
+        <TimePlot
+          title="보정 전 가속도 A · mg (기준선: 초기 OFF 배경)"
+          referenceLabel="초기 OFF 배경"
+          lineColor={colors.acceleration}
+          session={session}
+          colors={colors}
+          cursor={cursor}
+          onSelect={select}
+          reference={
+            session.background?.accel_ac_rms_g == null
+              ? null
+              : session.background.accel_ac_rms_g * 1000
+          }
+          points={points((f) => (f.accel.ac_rms_g === null ? null : f.accel.ac_rms_g * 1000))}
+        />
+      )}
       <TimePlot
-        title="각속도 크기 Ω · rad/s"
+        title={corrected ? '각속도 크기 Ω · rad/s (배경 보정 전)' : '각속도 크기 Ω · rad/s'}
         lineColor={colors.angularVelocity}
         session={session}
         colors={colors}
@@ -293,11 +449,17 @@ export function DampingCharts({
       />
       <CommandTimeline session={session} colors={colors} />
       <Text style={[styles.small, { color: colors.secondaryText }]}>
-        회색: 진동 꺼짐 · 점선: 준비/전환 · 음영: 집기 · 누락: 선 끊김
+        {corrected
+          ? '파란 배경: 진동 ON · 회색 배경: OFF · 점선: 준비·전환 또는 비교 보류 참고값\n감소율 공백: 진동 OFF, 센서·보정 계산 불가 또는 배경과 구분되지 않는 값'
+          : '파란 배경: 진동 ON · 회색 배경: OFF · 점선: 준비·전환 참고값 · 공백: 센서값 또는 기준값 계산 불가'}
       </Text>
       {detail && (
         <TimePlot
-          title="상세 0.5초 가속도 AC RMS · mg"
+          title={
+            corrected
+              ? '상세 0.5초 가속도 AC RMS · mg (배경 보정 전)'
+              : '상세 0.5초 가속도 AC RMS · mg'
+          }
           lineColor={colors.acceleration}
           session={session}
           colors={colors}
@@ -318,14 +480,16 @@ function CommandTimeline({ session, colors }: { session: DampingSession; colors:
     session.session.actual_duration_ms,
   );
   const x = (n: number) => 52 + (n / duration) * 298;
-  const { on, off } = vibrationInterval(session);
+  const intervals = vibrationIntervals(session);
   const interruptions = (session.vibration.native_events ?? []).filter((e) =>
     ['engine_stopped', 'engine_reset', 'playback_error'].includes(e.type),
   );
   return (
     <View>
       <Text style={[styles.small, { color: colors.secondaryText }]}>
-        동작 / 연속 진동 예약 · 엔진 상태
+        {session.config.vibration_enabled === false
+          ? '동작 안내 / 진동 OFF · 대조 측정'
+          : '동작 / 연속 진동 예약 · 엔진 상태'}
       </Text>
       <Svg width="100%" height={55} viewBox="0 0 366 55">
         {session.phases
@@ -344,18 +508,20 @@ function CommandTimeline({ session, colors }: { session: DampingSession; colors:
             />
           ))}
         <Rect x={52} y={24} width={298} height={9} fill={colors.border} />
-        {on !== null && session.vibration.start_succeeded && (
+        {intervals.map((interval, index) => (
           <Rect
-            x={x(on)}
+            key={index}
+            x={x(interval.on)}
             y={24}
             width={Math.max(
               0,
-              x(Math.min(off ?? session.session.actual_duration_ms, duration)) - x(on),
+              x(Math.min(interval.off, session.session.actual_duration_ms, duration)) -
+                x(interval.on),
             )}
             height={9}
             fill={colors.primary}
           />
-        )}
+        ))}
         {interruptions.map((e, i) => (
           <Line
             key={`engine-${i}`}
@@ -368,7 +534,9 @@ function CommandTimeline({ session, colors }: { session: DampingSession; colors:
           />
         ))}
         <SvgText x={52} y={49} fontSize={10} fill={colors.secondaryText}>
-          예약·명령 시간 · 물리적 모터 시작은 미검증
+          {session.config.vibration_enabled === false
+            ? '전체 구간 진동 OFF · 진동 요청 없음'
+            : '예약·명령 시간 · 물리적 모터 시작은 미검증'}
         </SvgText>
       </Svg>
       {interruptions.length > 0 && (

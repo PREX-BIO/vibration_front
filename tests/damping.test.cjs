@@ -1,15 +1,17 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  DAMPING_PROTOCOL,
-  dampingProtocolForPlatform,
+  LEGACY_DAMPING_PROTOCOL: DAMPING_PROTOCOL,
+  legacyDampingProtocolForPlatform: dampingProtocolForPlatform,
 } = require('../.test-build/config/dampingProtocol.js');
 const { DampingController } = require('../.test-build/lib/dampingController.js');
+const { buildIOSHapticPattern } = require('../.test-build/lib/iosVibration.js');
 const {
-  createDampingExample,
+  createDampingExample: createExample,
   syntheticDampingSeed,
   importDamping,
 } = require('../.test-build/lib/dampingReplay.js');
+const createDampingExample = (config = DAMPING_PROTOCOL) => createExample(config);
 const {
   vectorStats,
   reductionPct,
@@ -32,6 +34,7 @@ function rig(overrides = {}, seed = syntheticDampingSeed(), config = DAMPING_PRO
   let scheduled = null,
     completionSent = false;
   const log = [],
+    hapticRequests = [],
     finished = [],
     snapshots = [];
   const controller = new DampingController(
@@ -61,8 +64,10 @@ function rig(overrides = {}, seed = syntheticDampingSeed(), config = DAMPING_PRO
         return () => hapticListeners.delete(callback);
       },
       scheduleHaptics: (request) => {
+        hapticRequests.push(structuredClone(request));
+        completionSent = false;
         assert.equal(request.intensity, 1.0);
-        assert.equal(request.sharpness, 0.5);
+        assert.equal(request.sharpness, null);
         log.push({
           pattern: request.duration_ms,
           repeat: false,
@@ -76,6 +81,10 @@ function rig(overrides = {}, seed = syntheticDampingSeed(), config = DAMPING_PRO
           native_response_ms: 900000 + now,
           native_scheduled_start_ms: 900000 + now + request.delay_ms,
           native_scheduled_end_ms: 900000 + now + request.delay_ms + request.duration_ms,
+          ios_pattern: buildIOSHapticPattern(
+            request.playback_mode ?? 'standard',
+            request.duration_ms,
+          ),
         };
         return scheduled;
       },
@@ -129,6 +138,7 @@ function rig(overrides = {}, seed = syntheticDampingSeed(), config = DAMPING_PRO
     sample,
     native,
     hapticListeners,
+    hapticRequests,
     log,
     finished,
     snapshots,
@@ -136,6 +146,317 @@ function rig(overrides = {}, seed = syntheticDampingSeed(), config = DAMPING_PRO
     listeners,
   };
 }
+
+for (const platform of ['ios', 'android']) {
+  for (const preference of ['standard', 'waveform_once']) {
+    test(`${platform} motor-off control collects both sensors and compares phases without any haptic calls (${preference})`, () => {
+      const nativeCalls = [];
+      const forbidden = () => {
+        nativeCalls.push('called');
+        throw new Error('Haptics unavailable');
+      };
+      const r = rig(
+        {
+          vibrate: forbidden,
+          cancelVibration: forbidden,
+          scheduleHaptics: forbidden,
+          subscribeHaptics: forbidden,
+        },
+        syntheticDampingSeed(),
+        dampingProtocolForPlatform(platform),
+      );
+      r.controller.start(r.seed, preference, preference, false);
+      r.tick(3000);
+      for (let time = 3000; time <= 34000; time += 10) {
+        r.sample(time);
+        r.sample(time, 'gyroscope');
+        if (time % 100 === 0) r.tick(time);
+      }
+      const s = r.finished[0];
+      assert.equal(s.session.status, 'completed');
+      assert.equal(s.session.actual_duration_ms, 31000);
+      assert.equal(s.config.vibration_enabled, false);
+      assert.equal(s.vibration.api, 'none');
+      assert.equal(s.vibration.duration_ms, 0);
+      assert.equal(s.vibration.duration_s, 0);
+      assert.equal(s.vibration.start_request_ms, null);
+      assert.equal(s.vibration.stop_request_ms, null);
+      assert.equal(s.vibration.start_succeeded, null);
+      assert.equal(s.vibration.stop_succeeded, null);
+      assert.equal(s.vibration.ios_pattern, undefined);
+      assert.equal(s.vibration.android_waveform, undefined);
+      assert.equal(s.vibration.native_receipt, null);
+      assert.deepEqual(s.vibration.native_events, []);
+      assert.deepEqual(nativeCalls, []);
+      assert.equal(s.events.filter((e) => e.type === 'vibration_disabled').length, 1);
+      assert.equal(s.raw.accelerometer.length, 3101);
+      assert.equal(s.raw.gyroscope.length, 3101);
+      assert.equal(s.features.length, 291);
+      assert.ok(
+        s.features.every((f) => f.accel.valid && f.gyro.valid && f.context === 'motor_off'),
+      );
+      assert.equal(s.baseline.valid, true);
+      near(s.baseline.accel_ac_rms_g, 0.002 / Math.sqrt(2));
+      assert.ok(s.summary.phases.every((p) => p.accel_reduction_pct.valid));
+      assert.ok(s.features.every((f) => Math.abs(f.accel.reduction_pct) < 1e-9));
+      assert.ok(!s.summary.quality_notes.includes('weak_motor_response'));
+      assert.equal(s.background, undefined);
+      const saved = JSON.parse(serializeSession(s));
+      const replay = importDamping(saved);
+      assert.equal(replay.config.vibration_enabled, false);
+      assert.deepEqual(replay.vibration, saved.vibration);
+      assert.deepEqual(replay.raw, saved.raw);
+      assert.deepEqual(replay.features, saved.features);
+      assert.deepEqual(replay.summary, saved.summary);
+      assert.equal(r.timers.size, 0);
+      assert.equal(r.listeners.accelerometer.size, 0);
+      assert.equal(r.listeners.gyroscope.size, 0);
+    });
+  }
+
+  test(`${platform} control runs switch OFF / ON / OFF without leaking a playback setting`, () => {
+    const r = rig({}, syntheticDampingSeed(), dampingProtocolForPlatform(platform));
+    for (const [cycle, enabled] of [false, true, false].entries()) {
+      const base = cycle * 34000;
+      r.controller.start({ ...r.seed, id: `toggle-${cycle}` }, 'standard', 'standard', enabled);
+      for (let time = base + 100; time <= base + 34000; time += 100) r.tick(time);
+      const s = r.finished[cycle];
+      assert.equal(s.session.status, 'completed');
+      assert.equal(s.config.vibration_enabled, enabled);
+      assert.equal(s.vibration.start_succeeded, enabled ? true : null);
+      assert.equal(
+        s.vibration.api,
+        enabled ? (platform === 'ios' ? 'CoreHaptics' : 'ReactNative.Vibration') : 'none',
+      );
+      assert.equal(r.log.filter((v) => typeof v === 'object').length, cycle === 0 ? 0 : 1);
+      assert.equal(r.log.filter((v) => v === 'cancel').length, cycle === 0 ? 0 : 1);
+      r.controller.settle(s);
+      r.controller.reset();
+    }
+  });
+}
+
+test('motor-off controls cancel countdowns and preserve partial recordings without requiring native haptics', () => {
+  for (const reason of ['countdown', 'user_stop', 'app_state:background', 'disposed']) {
+    const r = rig({ scheduleHaptics: undefined, subscribeHaptics: undefined });
+    r.controller.start(r.seed, 'standard', 'standard', false);
+    if (reason !== 'countdown') {
+      r.tick(3000);
+      r.sample(3010);
+      r.sample(3010, 'gyroscope');
+    }
+    if (reason === 'disposed') r.controller.dispose();
+    else r.controller.stop('aborted', reason);
+    assert.ok(!r.log.includes('cancel'));
+    assert.equal(r.hapticRequests.length, 0);
+    assert.equal(r.timers.size, 0);
+    assert.equal(r.listeners.accelerometer.size, 0);
+    if (reason === 'countdown') {
+      assert.equal(r.finished.length, 0);
+      assert.equal(r.controller.getSnapshot().stage, 'ready');
+    } else {
+      const s = r.finished[0];
+      assert.equal(s.session.status, 'aborted');
+      assert.equal(s.raw.accelerometer.length, 1);
+      assert.equal(s.config.vibration_enabled, false);
+      assert.equal(importDamping(JSON.parse(serializeSession(s))).vibration.api, 'none');
+    }
+  }
+});
+
+test('import rejects control metadata that contradicts playback, preserving historical enabled records', () => {
+  const r = rig();
+  r.controller.start(r.seed, 'standard', 'standard', false);
+  r.tick(3000);
+  r.controller.stop();
+  const saved = JSON.parse(serializeSession(r.finished[0]));
+  const invalid = [
+    (s) => {
+      s.config.vibration_enabled = 'false';
+    },
+    (s) => {
+      delete s.config.vibration_enabled;
+    },
+    (s) => {
+      s.vibration.api = 'CoreHaptics';
+    },
+    (s) => {
+      s.vibration.start_succeeded = true;
+    },
+    (s) => {
+      s.vibration.start_request_ms = 3000;
+    },
+    (s) => {
+      s.vibration.duration_ms = 25000;
+    },
+    (s) => {
+      s.vibration.ios_pattern = buildIOSHapticPattern('standard', 25000);
+    },
+    (s) => {
+      s.vibration.native_events = [{ type: 'completed' }];
+    },
+  ];
+  for (const mutate of invalid) {
+    const s = structuredClone(saved);
+    mutate(s);
+    assert.throws(() => importDamping(s));
+  }
+  const historical = JSON.parse(serializeSession(createDampingExample()));
+  delete historical.config.vibration_enabled;
+  const imported = importDamping(historical);
+  assert.deepEqual(imported.features, historical.features);
+  assert.deepEqual(imported.summary, historical.summary);
+});
+
+test('iOS waveform repeats across measurements, switches back to standard, and round-trips its native pattern', () => {
+  const r = rig();
+  for (const [cycle, mode] of ['waveform_once', 'waveform_once', 'standard'].entries()) {
+    const base = cycle * 34000;
+    r.controller.start({ ...r.seed, id: `ios-${cycle}` }, 'standard', mode);
+    for (let time = base + 100; time <= base + 34000; time += 100) r.tick(time);
+    const s = r.finished[cycle];
+    assert.equal(s.session.status, 'completed');
+    assert.equal(s.session.actual_duration_ms, 31000);
+    assert.equal(r.hapticRequests.length, cycle + 1);
+    assert.deepEqual(r.hapticRequests[cycle], {
+      playback_id: `ios-${cycle}`,
+      delay_ms: 3000,
+      duration_ms: 25000,
+      intensity: 1,
+      sharpness: null,
+      playback_mode: mode,
+    });
+    assert.deepEqual(s.vibration.ios_pattern, {
+      mode,
+      events:
+        mode === 'standard'
+          ? [{ relative_time_ms: 0, duration_ms: 25000 }]
+          : [
+              { relative_time_ms: 0, duration_ms: 8000 },
+              { relative_time_ms: 8000, duration_ms: 8000 },
+              { relative_time_ms: 16000, duration_ms: 8000 },
+              { relative_time_ms: 24000, duration_ms: 1000 },
+            ],
+    });
+    assert.deepEqual(s.vibration.native_receipt.ios_pattern, s.vibration.ios_pattern);
+    assert.equal(s.vibration.scheduled_start_ms, 3000);
+    assert.equal(s.vibration.scheduled_end_ms, 28000);
+    assert.equal(s.vibration.completion_received_ms, 28000);
+    assert.equal(s.vibration.duration_ms, 25000);
+    assert.equal(s.vibration.repeat, false);
+    assert.equal(s.vibration.android_waveform, undefined);
+    assert.deepEqual(importDamping(JSON.parse(serializeSession(s))).vibration, s.vibration);
+    assert.equal(r.hapticListeners.size, 0);
+    assert.equal(r.timers.size, 0);
+    r.controller.settle(s);
+    r.controller.reset();
+  }
+});
+
+test('switching iOS playback modes does not change analysis for identical raw sensor data', () => {
+  const records = ['standard', 'waveform_once'].map((mode) => {
+    const r = rig();
+    r.controller.start(r.seed, 'standard', mode);
+    r.tick(3000);
+    for (let time = 3000; time <= 34000; time += 10) {
+      r.sample(time);
+      r.sample(time, 'gyroscope');
+      if (time % 100 === 0) r.tick(time);
+    }
+    assert.equal(r.finished[0].session.status, 'completed');
+    return r.finished[0];
+  });
+  assert.deepEqual(records[0].raw, records[1].raw);
+  assert.deepEqual(records[0].features, records[1].features);
+  assert.deepEqual(records[0].summary, records[1].summary);
+  const replay = importDamping(JSON.parse(serializeSession(records[1])));
+  assert.deepEqual(replay.features, records[1].features);
+  assert.deepEqual(replay.summary, records[1].summary);
+});
+
+test('iOS waveform stop, background and disposal cancel the entire pattern and preserve partial data', () => {
+  for (const reason of ['manual', 'app_state:background', 'disposed']) {
+    const r = rig();
+    r.controller.start(r.seed, 'standard', 'waveform_once');
+    r.tick(3000);
+    r.sample(14010); // First segment has ended; later native events remain scheduled.
+    const stale = [...r.hapticListeners][0];
+    if (reason === 'disposed') r.controller.dispose();
+    else r.controller.stop('aborted', reason);
+    const s = r.finished[0];
+    assert.equal(s.session.status, 'aborted');
+    assert.equal(s.raw.accelerometer.length, 1);
+    assert.equal(r.log.filter((v) => v === 'cancel').length, 1);
+    assert.ok(r.log.indexOf('cancel') < r.log.indexOf('unsubscribe:accelerometer'));
+    assert.equal(r.hapticListeners.size, 0);
+    assert.equal(r.timers.size, 0);
+    stale({ playback_id: s.session.id, type: 'completed', native_event_ms: 931000, detail: null });
+    assert.equal(s.vibration.completion_received_ms, null);
+    assert.equal(r.finished.length, 1);
+    assert.deepEqual(importDamping(JSON.parse(serializeSession(s))).vibration, s.vibration);
+  }
+});
+
+test('iOS waveform rejects a native receipt that reports the wrong pattern', () => {
+  const r = rig({
+    scheduleHaptics: (request) => ({
+      playback_id: request.playback_id,
+      native_request_ms: 0,
+      native_response_ms: 0,
+      native_scheduled_start_ms: 3000,
+      native_scheduled_end_ms: 28000,
+      ios_pattern: buildIOSHapticPattern('standard', 25000),
+    }),
+  });
+  r.controller.start(r.seed, 'standard', 'waveform_once');
+  r.tick(3000);
+  assert.equal(r.finished[0].session.status, 'aborted');
+  assert.equal(r.finished[0].session.abort_reason, 'vibration_start_failed');
+  assert.equal(r.log.filter((v) => v === 'cancel').length, 1);
+  assert.equal(r.timers.size, 0);
+});
+
+test('iOS pattern imports reject mismatched modes, gaps, durations and receipts; old records stay unmodified', () => {
+  const r = rig();
+  r.controller.start(r.seed, 'standard', 'waveform_once');
+  for (let time = 100; time <= 34000; time += 100) r.tick(time);
+  const valid = r.finished[0];
+  for (const mutate of [
+    (s) => {
+      s.vibration.ios_pattern.mode = 'repeat';
+    },
+    (s) => {
+      s.vibration.ios_pattern.events[1].relative_time_ms += 1;
+    },
+    (s) => {
+      s.vibration.ios_pattern.events[3].duration_ms += 1;
+    },
+    (s) => {
+      s.vibration.ios_pattern.events.pop();
+    },
+    (s) => {
+      delete s.vibration.native_receipt.ios_pattern;
+    },
+    (s) => {
+      s.vibration.native_receipt.ios_pattern.mode = 'standard';
+    },
+    (s) => {
+      s.vibration.repeat = true;
+    },
+    (s) => {
+      delete s.vibration.ios_pattern;
+    },
+  ]) {
+    const bad = structuredClone(valid);
+    mutate(bad);
+    assert.throws(() => importDamping(bad));
+  }
+  const old = createDampingExample();
+  delete old.vibration.ios_pattern;
+  const replay = importDamping(JSON.parse(serializeSession(old)));
+  assert.equal(replay.vibration.ios_pattern, undefined);
+  assert.deepEqual(replay.features, old.features);
+});
 
 test('v3 reduction preserves positive, zero and unbounded negative values', () => {
   near(reductionPct(0.0012, 0.002), 40);
@@ -364,7 +685,7 @@ for (const platform of ['ios', 'android']) {
     );
     assert.equal(s.vibration.api, platform === 'ios' ? 'CoreHaptics' : 'ReactNative.Vibration');
     assert.equal(s.vibration.intensity, platform === 'ios' ? 1.0 : null);
-    assert.equal(s.vibration.sharpness, platform === 'ios' ? 0.5 : null);
+    assert.equal(s.vibration.sharpness, null);
     assert.equal(s.vibration.pattern, null);
     assert.equal(s.vibration.duration_ms, 25000);
     assert.equal(s.vibration.start_request_ms, platform === 'ios' ? 0 : 3000);
@@ -853,6 +1174,7 @@ test('timing mismatch invalidates formal summaries without erasing baseline, raw
   const s = reanalyzeDamping(source);
   assert.equal(s.baseline.accel_ac_rms_g, source.baseline.accel_ac_rms_g);
   assert.deepEqual(s.features, source.features);
+  assert.equal(s.background, undefined);
   assert.deepEqual(s.raw, source.raw);
   assert.ok(
     s.summary.phases.every(
@@ -946,20 +1268,50 @@ test('invalid native receipt abort remains an importable partial v4 record', () 
   assert.equal(importDamping(JSON.parse(serializeSession(s))).session.status, 'aborted');
 });
 
-test('restored intensity is saved as 1.0 while historical 0.5 records keep their original setting', () => {
+test('sharpness omission is recorded while historical explicit sharpness and intensity remain unchanged', () => {
   const current = createDampingExample();
   assert.equal(current.vibration.intensity, 1.0);
-  assert.equal(current.vibration.settings_id, 'continuous_i1.0_s0.5_v1');
-  assert.equal(importDamping(JSON.parse(serializeSession(current))).vibration.intensity, 1.0);
-  const previous = createDampingExample({
-    ...DAMPING_PROTOCOL,
-    haptic_intensity: 0.5,
-    haptic_settings_id: 'continuous_i0.5_s0.5_v1',
-  });
-  const original = serializeSession(previous);
-  const replay = importDamping(JSON.parse(original));
-  assert.equal(replay.vibration.intensity, 0.5);
-  assert.equal(replay.config.haptic_intensity, 0.5);
-  assert.equal(replay.vibration.settings_id, 'continuous_i0.5_s0.5_v1');
-  assert.equal(serializeSession(previous), original);
+  assert.equal(current.vibration.sharpness, null);
+  assert.equal(current.config.haptic_sharpness, null);
+  assert.equal(current.vibration.settings_id, 'continuous_i1.0_sharpness_unspecified_v1');
+  const saved = JSON.parse(serializeSession(current));
+  const imported = importDamping(saved);
+  assert.equal(imported.vibration.intensity, 1.0);
+  assert.equal(imported.vibration.sharpness, null);
+  for (const intensity of [0.5, 1.0]) {
+    const id = intensity === 0.5 ? 'continuous_i0.5_s0.5_v1' : 'continuous_i1.0_s0.5_v1';
+    const previous = createDampingExample({
+      ...DAMPING_PROTOCOL,
+      haptic_intensity: intensity,
+      haptic_sharpness: 0.5,
+      haptic_settings_id: id,
+    });
+    const original = serializeSession(previous);
+    const replay = importDamping(JSON.parse(original));
+    assert.equal(replay.vibration.intensity, intensity);
+    assert.equal(replay.config.haptic_intensity, intensity);
+    assert.equal(replay.vibration.sharpness, 0.5);
+    assert.equal(replay.config.haptic_sharpness, 0.5);
+    assert.equal(replay.vibration.settings_id, id);
+    assert.deepEqual(replay.features, current.features);
+    assert.equal(serializeSession(previous), original);
+  }
+  for (const mutate of [
+    (s) => {
+      s.config.haptic_sharpness = 0.5;
+    },
+    (s) => {
+      s.vibration.sharpness = 0.5;
+    },
+    (s) => {
+      delete s.config.haptic_sharpness;
+    },
+    (s) => {
+      delete s.vibration.sharpness;
+    },
+  ]) {
+    const changed = structuredClone(saved);
+    mutate(changed);
+    assert.throws(() => importDamping(changed));
+  }
 });

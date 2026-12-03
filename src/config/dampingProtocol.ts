@@ -1,5 +1,8 @@
 import type { DampingConfig, DampingPhase } from '../types/damping';
 
+/** Historical background-corrected records only; new measurements use the ON contact reference. */
+export const BACKGROUND_ANALYSIS_VERSION = 'accel_ac_rms_2s_background_corrected_31s_v2';
+
 const rows: [string, number, number, DampingPhase['target_level'], string, string][] = [
   ['off_pre', 0, 3, 'off', '힘 빼고 접촉만 유지', '최소 접촉'],
   ['light_ref', 3, 8, 'contact', '그대로 유지 · 기준 측정', '최소 접촉'],
@@ -10,7 +13,7 @@ const rows: [string, number, number, DampingPhase['target_level'], string, strin
   ['off_post', 28, 31, 'off', '그대로 유지 · 종료 기록', '최소 접촉'],
 ];
 
-export const DAMPING_PROTOCOL: DampingConfig = {
+export const LEGACY_DAMPING_PROTOCOL: DampingConfig = {
   protocol_version: 'expo_desk_pinch_continuous_31s_v1',
   analysis_version: 'accel_ac_rms_2s_continuous_31s_v1',
   countdown_ms: 3000,
@@ -18,10 +21,11 @@ export const DAMPING_PROTOCOL: DampingConfig = {
   vibration_start_ms: 3000,
   vibration_end_ms: 28000,
   vibration_duration_ms: 25000,
+  vibration_enabled: true,
   vibration_mode: 'ios_core_haptics_continuous',
   haptic_intensity: 1.0,
-  haptic_sharpness: 0.5,
-  haptic_settings_id: 'continuous_i1.0_s0.5_v1',
+  haptic_sharpness: null,
+  haptic_settings_id: 'continuous_i1.0_sharpness_unspecified_v1',
   ios_pulse_interval_ms: null,
   ios_pulse_tail_guard_ms: null,
   window_ms: 2000,
@@ -58,23 +62,142 @@ export const DAMPING_PROTOCOL: DampingConfig = {
   })),
 };
 
+export const LEGACY_PAIRED_ANALYSIS_VERSION = 'paired_off_on_fixed_frequency_31s_v1';
+export const PAIRED_ANALYSIS_VERSION = 'paired_off_on_fixed_frequency_power_difference_31s_v2';
+export const isPairedAnalysisVersion = (version: unknown) =>
+  version === PAIRED_ANALYSIS_VERSION || version === LEGACY_PAIRED_ANALYSIS_VERSION;
+export const isPairedProtocol = (config: DampingConfig) =>
+  isPairedAnalysisVersion(config.analysis_version);
+export const PAIRED_LEVELS = [
+  {
+    id: 'contact',
+    label: '가벼운 접촉',
+    target: 'contact' as const,
+    cue: '가볍게 접촉하고 유지',
+    effort: '최소 접촉',
+  },
+  {
+    id: 'low',
+    label: '약하게 집기',
+    target: 'low' as const,
+    cue: '약하게 집고 유지',
+    effort: '주관적 노력 2/10 정도',
+  },
+  {
+    id: 'medium',
+    label: '중간으로 집기',
+    target: 'medium' as const,
+    cue: '중간으로 집고 유지',
+    effort: '주관적 노력 4/10 정도',
+  },
+  {
+    id: 'high',
+    label: '강하게 집기',
+    target: 'higher' as const,
+    cue: '강하게 집고 유지',
+    effort: '주관적 노력 6/10 정도',
+  },
+];
+const pairedRows = PAIRED_LEVELS.flatMap((level, i) => [
+  {
+    phase_id: `${level.id}_off`,
+    pair_id: level.id,
+    target_level: level.target,
+    motor_on: false,
+    cue: `${level.cue} · 진동 OFF`,
+    effort_cue: level.effort,
+    planned_start_ms: i * 7000,
+    planned_end_ms: i * 7000 + 3000,
+  },
+  {
+    phase_id: `${level.id}_on`,
+    pair_id: level.id,
+    target_level: level.target,
+    motor_on: true,
+    cue: `${level.label} · 같은 힘 유지 · 진동 ON`,
+    effort_cue: '진동이 켜져도 힘을 바꾸지 마세요',
+    planned_start_ms: i * 7000 + 3000,
+    planned_end_ms: i * 7000 + 7000,
+  },
+]);
+export const DAMPING_PROTOCOL: DampingConfig = {
+  ...LEGACY_DAMPING_PROTOCOL,
+  protocol_version: 'expo_paired_off_on_31s_ios_v1',
+  analysis_version: PAIRED_ANALYSIS_VERSION,
+  vibration_duration_ms: 16000,
+  vibration_windows: PAIRED_LEVELS.map((_, i) => ({
+    start_ms: i * 7000 + 3000,
+    end_ms: i * 7000 + 7000,
+  })),
+  off_phase_settle_ms: 1000,
+  periodic_analysis: {
+    method: 'floating_mean_sinusoid_least_squares_v1',
+    search_min_hz: 5,
+    search_max_hz: 45,
+    search_step_hz: 0.25,
+    refine_step_hz: 0.01,
+    comparison_policy: 'matched_off_power_difference',
+  },
+  reference_phase_id: 'contact_on',
+  off_pre_phase_id: 'contact_off',
+  off_post_phase_id: 'release_off',
+  phases: [
+    ...pairedRows,
+    {
+      phase_id: 'release_off',
+      target_level: 'off' as const,
+      motor_on: false,
+      cue: '힘 풀고 유지 · 진동 OFF',
+      effort_cue: '힘을 푼 상태로 종료까지 유지',
+      planned_start_ms: 28000,
+      planned_end_ms: 31000,
+    },
+  ].map((p) => ({
+    ...p,
+    actual_start_ms: null,
+    actual_end_ms: null,
+    summary_start_ms: null,
+    summary_end_ms: null,
+    completed: false,
+  })),
+};
+
 export function supportsDampingMeasurement(platform: string) {
   return platform === 'ios' || platform === 'android';
 }
 
-export function dampingProtocolForPlatform(platform: string): DampingConfig {
+function platformProtocol(platform: string, base: DampingConfig): DampingConfig {
   return {
-    ...DAMPING_PROTOCOL,
+    ...base,
+    // Android does not use these Core Haptics parameters; retain its existing metadata.
+    ...(platform === 'android'
+      ? { haptic_sharpness: 0.5, haptic_settings_id: 'continuous_i1.0_s0.5_v1' }
+      : {}),
     protocol_version:
       platform === 'android'
-        ? 'expo_desk_pinch_continuous_31s_android_v1'
-        : DAMPING_PROTOCOL.protocol_version,
+        ? isPairedProtocol(base)
+          ? 'expo_paired_off_on_31s_android_v1'
+          : 'expo_desk_pinch_continuous_31s_android_v1'
+        : base.protocol_version,
     vibration_mode: platform === 'android' ? 'android_continuous' : 'ios_core_haptics_continuous',
   };
 }
+export const dampingProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, DAMPING_PROTOCOL);
+export const legacyDampingProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, LEGACY_DAMPING_PROTOCOL);
 
 export const phaseLabel = (phase: DampingPhase) =>
   ({
+    contact_off: '가볍게 접촉 · OFF',
+    contact_on: '가볍게 접촉 · ON',
+    low_off: '약하게 집기 · OFF',
+    low_on: '약하게 집기 · ON',
+    medium_off: '중간으로 집기 · OFF',
+    medium_on: '중간으로 집기 · ON',
+    high_off: '강하게 집기 · OFF',
+    high_on: '강하게 집기 · ON',
+    release_off: '힘 풀기 · OFF',
     off_pre: '진동 꺼짐 · 전',
     motor_settle: '진동 준비',
     light_ref: '기준 접촉',
@@ -92,13 +215,46 @@ export const recordingDuration = (config: DampingConfig) =>
   config.recording_duration_ms ?? config.duration_ms!;
 
 export const phaseSettle = (config: DampingConfig, phase: DampingPhase) =>
-  phase.target_level === 'off'
+  phase.motor_on === false || phase.target_level === 'off'
     ? (config.off_phase_settle_ms ?? config.phase_settle_ms)
     : config.phase_settle_ms;
 
 export function vibrationInterval(session: import('../types/damping').DampingSession) {
+  if (isPairedProtocol(session.config)) {
+    const windows = vibrationIntervals(session);
+    return { on: windows[0]?.on ?? null, off: windows.at(-1)?.off ?? null };
+  }
+  if (session.config.vibration_enabled === false) return { on: null, off: null };
   const v = session.vibration;
   const on = v.start_succeeded ? (v.scheduled_start_ms ?? v.start_request_ms) : null;
   const ends = [v.scheduled_end_ms, v.stop_request_ms].filter((t): t is number => t != null);
   return { on, off: ends.length ? Math.min(...ends) : null };
+}
+
+export function vibrationIntervals(
+  session: import('../types/damping').DampingSession,
+): { on: number; off: number }[] {
+  if (!isPairedProtocol(session.config)) {
+    const { on, off } = vibrationInterval(session);
+    return on !== null ? [{ on, off: off ?? Infinity }] : [];
+  }
+  if (session.config.vibration_enabled === false) return [];
+  const v = session.vibration;
+  if (v.api === 'ReactNative.Vibration')
+    return (v.requests ?? [])
+      .filter((r) => r.start_succeeded)
+      .map((r) => ({
+        on: r.start_request_ms,
+        off: Math.min(r.end_ms, r.stop_request_ms ?? Infinity),
+      }));
+  if (!v.start_succeeded || v.scheduled_start_ms == null) return [];
+  return (v.ios_pattern?.events ?? [])
+    .map((e) => ({
+      on: v.scheduled_start_ms! + e.relative_time_ms,
+      off: Math.min(
+        v.scheduled_start_ms! + e.relative_time_ms + e.duration_ms,
+        v.stop_request_ms ?? Infinity,
+      ),
+    }))
+    .filter((w) => w.off > w.on);
 }

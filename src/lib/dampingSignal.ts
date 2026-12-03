@@ -1,6 +1,15 @@
-import { phaseSettle, vibrationInterval } from '../config/dampingProtocol';
+import {
+  BACKGROUND_ANALYSIS_VERSION,
+  phaseSettle,
+  vibrationInterval,
+  vibrationIntervals,
+  isPairedProtocol,
+} from '../config/dampingProtocol';
+import { analyzePaired, clearPairedCache } from './pairedSignal';
 import type {
   Axis3,
+  BackgroundAnalysis,
+  BackgroundEstimate,
   DampingConfig,
   DampingPhase,
   DampingSession,
@@ -149,18 +158,21 @@ export function analyzeDampingWindow(
       (p.actual_end_ms ?? Infinity) > start,
   );
   const phase = phaseAtActual(s.phases, end - 1e-7);
-  const { on, off } = vibrationInterval(s);
-  const crossesCommand = [on, off].some((t) => t !== null && t > start && t < end);
-  const motorOff = on === null || end <= on || (off !== null && start >= off);
+  const { on } = vibrationInterval(s);
+  const intervals = vibrationIntervals(s);
+  const crossesCommand = intervals.some((w) => [w.on, w.off].some((t) => t > start && t < end));
+  const motorOff = !intervals.some((w) => w.on < end && w.off > start);
   const stableTime =
     phases.length === 1 &&
     phase !== undefined &&
     start >= phase.actual_start_ms! + phaseSettle(config, phase);
   const motorMatches =
+    s.config.vibration_enabled === false ||
+    phase?.motor_on === false ||
     phase?.target_level === 'off'
       ? motorOff
-      : on !== null && start >= on && (off === null || end <= off);
-  const eligible = stableTime && (s.schema_version !== '4.0' || motorMatches);
+      : intervals.some((w) => start >= w.on && end <= w.off);
+  const eligible = stableTime && (s.schema_version === '3.0' || motorMatches);
   const settling =
     phases.length === 1 &&
     (phase?.target_level === 'settle' ||
@@ -258,6 +270,7 @@ export function reductionPct(a: number | null, baseline: number | null): number 
 
 /** Same pure path for live snapshots, final saves and imported records. */
 export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): DampingSession {
+  if (isPairedProtocol(s.config)) return summarizePairedSession(s, input);
   const reference = s.phases.find((p) => p.phase_id === s.config.reference_phase_id)!;
   const selection = phaseFrames(s, reference, input);
   const baselineValues = selection.selected
@@ -345,7 +358,11 @@ export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): Damp
   const notes: string[] = [];
   if (timingMismatch) notes.push('timing_mismatch');
   if (reference.completed && b === null) notes.push('baseline_unavailable');
-  if (response !== null && response < s.config.weak_response_ratio_note)
+  if (
+    s.config.vibration_enabled !== false &&
+    response !== null &&
+    response < s.config.weak_response_ratio_note
+  )
     notes.push('weak_motor_response');
   if (cv !== null && cv > s.config.baseline_cv_note) notes.push('unstable_baseline');
   if (s.observations.phone_moved || s.observations.extra_contact) notes.push('manual_artifact');
@@ -370,7 +387,7 @@ export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): Damp
     timestamp_resets: s.events.filter((e) => e.type === 'timestamp_reset' && e.sensor === sensor)
       .length,
   });
-  return {
+  const result: DampingSession = {
     ...s,
     baseline,
     features: frames,
@@ -384,9 +401,325 @@ export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): Damp
       sensors: { accelerometer: stats('accelerometer'), gyroscope: stats('gyroscope') },
     },
   };
+  return usesBackgroundCorrection(result) ? correctBackground(result) : result;
+}
+
+export const usesBackgroundCorrection = (s: DampingSession) =>
+  s.analysis_version === BACKGROUND_ANALYSIS_VERSION;
+
+function summarizePairedSession(s: DampingSession, frames: FeatureFrame[]): DampingSession {
+  const paired = analyzePaired(s, sensorWindow);
+  const stats = (sensor: 'accelerometer' | 'gyroscope') => ({
+    sample_count: s.raw[sensor].length,
+    invalid_samples: s.raw[sensor].filter((v) => !v.valid).length,
+    invalid_frames: frames.filter(
+      (f) => !(sensor === 'accelerometer' ? f.accel.valid : f.gyro.valid),
+    ).length,
+    sensor_rate_hz: rate(
+      s.raw[sensor].map((v) => v.sensor_timestamp_s),
+      1,
+    ),
+    receive_rate_hz: rate(
+      s.raw[sensor].map((v) => v.t_receive_ms),
+      1000,
+    ),
+    gap_events: s.events.filter((e) => e.type === 'sensor_gap' && e.sensor === sensor).length,
+    timestamp_resets: s.events.filter((e) => e.type === 'timestamp_reset' && e.sensor === sensor)
+      .length,
+  });
+  const notes: string[] = [];
+  if (s.events.some((e) => e.type === 'timing_mismatch' || e.type === 'phase_skipped'))
+    notes.push('paired_timing_warning');
+  if (s.session.status === 'aborted') notes.push('aborted');
+  if (s.vibration.start_succeeded === false) notes.push('vibration_start_failed');
+  if (s.vibration.stop_succeeded === false) notes.push('vibration_stop_failed');
+  return {
+    ...s,
+    paired,
+    features: frames,
+    baseline: {
+      ...s.baseline,
+      accel_ac_rms_g: null,
+      valid: false,
+      reasons: ['paired_reference_stored_separately'],
+    },
+    summary: {
+      phases: [],
+      off_pre: null,
+      off_post: null,
+      baseline_cv: null,
+      baseline_to_off_pre_ratio: null,
+      quality_notes: notes,
+      sensors: { accelerometer: stats('accelerometer'), gyroscope: stats('gyroscope') },
+    },
+  };
+}
+
+/** Variances add only for uncorrelated components with a representative background. */
+export function subtractBackgroundPower(rms: number, backgroundPower: number) {
+  const excess = rms ** 2 - backgroundPower;
+  return { excess_power_g2: excess, accel_ac_rms_g: Math.sqrt(Math.max(0, excess)) };
+}
+
+function coefficientOfVariation(values: number[]): number | null {
+  if (!values.length) return null;
+  const mean = values.reduce((sum, v) => sum + v, 0) / values.length;
+  if (mean === 0) return 0;
+  return Math.sqrt(values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / values.length) / mean;
+}
+
+/** Non-overlapping short blocks detect changes that overlapping 2 s windows can hide. */
+function backgroundBlocks(s: DampingSession, from: number | null, end: number) {
+  const values: number[] = [];
+  let expected = 0;
+  if (from !== null) {
+    const config = {
+      ...s.config,
+      window_ms: 500,
+      min_samples_per_window: 20,
+      min_receive_span_ms: 400,
+    };
+    for (let t = from + 500; t <= end; t += 500) {
+      expected++;
+      const block = sensorWindow(s.raw.accelerometer, t, config);
+      if (block.stats) values.push(block.stats.ac);
+    }
+  }
+  return { values, expected, cv: coefficientOfVariation(values) };
+}
+
+function correctBackground(s: DampingSession): DampingSession {
+  const c = s.config;
+  const pre = s.phases.find((p) => p.phase_id === c.off_pre_phase_id)!;
+  const selection = phaseFrames(s, pre, s.features);
+  const selected = selection.selected.filter((f) => f.accel.valid && f.context === 'motor_off');
+  const powers = selected.map((f) => f.accel.ac_rms_g! ** 2);
+  const dist = distribution(
+    powers,
+    selection.expected,
+    pre.completed,
+    c.min_summary_valid_fraction,
+  );
+  const blocks = backgroundBlocks(s, selection.from, selection.end);
+  const backgroundReasons = [...dist.reasons];
+  if (!blocks.expected || blocks.values.length / blocks.expected < c.min_summary_valid_fraction)
+    backgroundReasons.push('background_blocks_missing');
+  if (blocks.cv !== null && blocks.cv > c.background_cv_limit!)
+    backgroundReasons.push('background_unstable');
+  const valid = backgroundReasons.length === 0;
+  const power = dist.median;
+  const noise = power === null ? null : Math.sqrt(power);
+  const range: [number, number] | null = selected.length
+    ? [
+        Math.min(...selected.map((f) => f.accel.ac_rms_g!)),
+        Math.max(...selected.map((f) => f.accel.ac_rms_g!)),
+      ]
+    : null;
+  // This is the observed OFF range, not a statistical detection limit or confidence interval.
+  const ceiling = range?.[1] ?? null;
+  const reference = s.phases.find((p) => p.phase_id === c.reference_phase_id)!;
+  const refFrames = phaseFrames(s, reference, s.features);
+  const refReasons = [...s.baseline.reasons];
+  if (!valid) refReasons.push('background_unavailable');
+  const refValues = refFrames.selected.filter((f) => f.accel.valid).map((f) => f.accel.ac_rms_g!);
+  const refPower = quantile(
+    refValues.map((v) => v ** 2),
+    0.5,
+  );
+  const correctedReference =
+    valid && power !== null && refPower !== null ? Math.sqrt(Math.max(0, refPower - power)) : null;
+  if (
+    valid &&
+    reference.completed &&
+    (correctedReference === null ||
+      correctedReference <= c.numeric_epsilon_g ||
+      quantile(refValues, 0.25)! <= ceiling! + c.numeric_epsilon_g)
+  )
+    refReasons.push('reference_within_background');
+  if (s.summary.baseline_cv !== null && s.summary.baseline_cv > c.baseline_cv_note)
+    refReasons.push('unstable_baseline');
+  const referenceValid =
+    reference.completed && refReasons.length === 0 && correctedReference !== null;
+
+  const post = s.phases.find((p) => p.phase_id === c.off_post_phase_id)!;
+  const postSelection = phaseFrames(s, post, s.features);
+  const postDist = distribution(
+    postSelection.selected
+      .filter((f) => f.accel.valid && f.context === 'motor_off')
+      .map((f) => f.accel.ac_rms_g!),
+    postSelection.expected,
+    post.completed,
+    c.min_summary_valid_fraction,
+  );
+  const postBlocks = backgroundBlocks(s, postSelection.from, postSelection.end);
+  const postValue = postDist.median;
+  const postRatio =
+    noise !== null && noise > c.numeric_epsilon_g && postValue !== null ? postValue / noise : null;
+  const comparisonReasons = [...refReasons];
+  if (s.summary.quality_notes.includes('timing_mismatch'))
+    comparisonReasons.push('timing_mismatch');
+  if (s.session.status === 'aborted') comparisonReasons.push('aborted');
+  if (post.completed || s.session.status === 'completed') {
+    if (
+      !postDist.valid ||
+      !postBlocks.expected ||
+      postBlocks.values.length / postBlocks.expected < c.min_summary_valid_fraction
+    )
+      comparisonReasons.push('post_background_unavailable');
+    if (postBlocks.cv !== null && postBlocks.cv > c.background_cv_limit!)
+      comparisonReasons.push('post_background_unstable');
+    if (
+      valid &&
+      postValue !== null &&
+      noise !== null &&
+      (postRatio !== null
+        ? postRatio > c.background_drift_ratio_limit! ||
+          postRatio < 1 / c.background_drift_ratio_limit!
+        : postValue > c.numeric_epsilon_g)
+    )
+      comparisonReasons.push('background_changed');
+  }
+  const comparisonStatus: BackgroundAnalysis['comparison_status'] = comparisonReasons.length
+    ? s.session.status === 'recording' && !reference.completed
+      ? 'pending'
+      : 'invalid'
+    : !referenceValid
+      ? 'pending'
+      : !post.completed
+        ? 'provisional'
+        : 'valid';
+  const background: BackgroundAnalysis = {
+    method: 'initial_off_power_subtraction_v1',
+    assumptions: ['stationary_background', 'uncorrelated_background_and_signal'],
+    source_phase_id: pre.phase_id,
+    source_start_ms: selection.from,
+    source_end_ms: pre.actual_end_ms,
+    available_at_ms: pre.completed ? pre.actual_end_ms : null,
+    frame_ids: selected.map((f) => f.frame_id),
+    valid,
+    reasons: [...new Set(backgroundReasons)],
+    power_g2: power,
+    accel_ac_rms_g: noise,
+    window_rms_range_g: range,
+    stability_block_rms_g: blocks.values,
+    stability_cv: blocks.cv,
+    reference_corrected_rms_g: correctedReference,
+    reference_valid: referenceValid,
+    reference_reasons: [...new Set(refReasons)],
+    post_off_rms_g: postValue,
+    post_frame_ids: postSelection.selected
+      .filter((f) => f.accel.valid && f.context === 'motor_off')
+      .map((f) => f.frame_id),
+    post_stability_block_rms_g: postBlocks.values,
+    post_stability_cv: postBlocks.cv,
+    post_to_pre_rms_ratio: postRatio,
+    comparison_status: comparisonStatus,
+    comparison_reasons: [...new Set(comparisonReasons)],
+  };
+  const frames = s.features.map((f): FeatureFrame => {
+    const observed = f.accel.ac_rms_g;
+    const corrected =
+      valid && power !== null && f.accel.valid && observed !== null
+        ? subtractBackgroundPower(observed, power)
+        : null;
+    const status: BackgroundEstimate['status'] = !f.accel.valid
+      ? 'sensor_invalid'
+      : !corrected
+        ? 'background_unavailable'
+        : observed! <= ceiling! + c.numeric_epsilon_g
+          ? 'within_background'
+          : 'above_background';
+    const reasons = [...comparisonReasons];
+    if (!f.accel.valid) reasons.push(...f.accel.reasons);
+    if (status === 'within_background') reasons.push('within_background');
+    if (f.context !== 'steady' || !f.summary_eligible) reasons.push(f.context);
+    const estimate =
+      referenceValid && status === 'above_background' && f.context !== 'motor_off'
+        ? reductionPct(corrected!.accel_ac_rms_g, correctedReference)
+        : null;
+    const reduction = !reasons.length ? estimate : null;
+    return {
+      ...f,
+      background_corrected: {
+        excess_power_g2: corrected?.excess_power_g2 ?? null,
+        accel_ac_rms_g: corrected?.accel_ac_rms_g ?? null,
+        status,
+        estimated_reduction_pct: estimate,
+        reduction_pct: reduction,
+        reduction_reasons: [...new Set(reasons)],
+      },
+    };
+  });
+  const summaries = s.summary.phases.map((summary) => {
+    const phase = s.phases.find((p) => p.phase_id === summary.phase_id)!;
+    const { selected, expected } = phaseFrames(s, phase, frames);
+    const correctedA = distribution(
+      selected.map((f) => f.background_corrected!.accel_ac_rms_g),
+      expected,
+      phase.completed,
+      c.min_summary_valid_fraction,
+    );
+    const correctedD = distribution(
+      selected.map((f) => f.background_corrected!.reduction_pct),
+      expected,
+      phase.completed,
+      c.min_summary_valid_fraction,
+    );
+    if (!correctedD.valid)
+      correctedD.reasons = [
+        ...new Set([
+          ...correctedD.reasons,
+          ...comparisonReasons,
+          ...(phase.target_level === 'off'
+            ? ['motor_off']
+            : selected.flatMap((f) => f.background_corrected!.reduction_reasons)),
+        ]),
+      ];
+    return {
+      ...summary,
+      background_corrected_accel_ac_rms_g: correctedA,
+      background_corrected_reduction_pct: correctedD,
+    };
+  });
+  return {
+    ...s,
+    background,
+    features: frames,
+    summary: {
+      ...s.summary,
+      phases: summaries,
+      off_pre: summaries.find((p) => p.phase_id === c.off_pre_phase_id) ?? null,
+      off_post: summaries.find((p) => p.phase_id === c.off_post_phase_id) ?? null,
+      quality_notes: [
+        ...new Set([
+          ...s.summary.quality_notes,
+          ...(pre.completed ? backgroundReasons : []),
+          ...(reference.completed ? comparisonReasons : []),
+        ]),
+      ],
+    },
+  };
+}
+
+/** Shared display accessors never fall back to uncorrected values when calibration fails. */
+export function displayedAcceleration(s: DampingSession, f?: FeatureFrame) {
+  return usesBackgroundCorrection(s)
+    ? (f?.background_corrected?.accel_ac_rms_g ?? null)
+    : (f?.accel.ac_rms_g ?? null);
+}
+export function displayedReduction(s: DampingSession, f?: FeatureFrame) {
+  return usesBackgroundCorrection(s)
+    ? (f?.background_corrected?.estimated_reduction_pct ?? null)
+    : (f?.accel.reduction_pct ?? null);
+}
+export function displayedBaseline(s: DampingSession) {
+  return usesBackgroundCorrection(s)
+    ? (s.background?.reference_corrected_rms_g ?? null)
+    : s.baseline.accel_ac_rms_g;
 }
 
 export function reanalyzeDamping(s: DampingSession): DampingSession {
+  if (isPairedProtocol(s.config)) clearPairedCache(s);
   const frames: FeatureFrame[] = [];
   for (let end = s.config.window_ms; end <= s.session.actual_duration_ms; end += s.config.hop_ms)
     frames.push(analyzeDampingWindow(s, end));

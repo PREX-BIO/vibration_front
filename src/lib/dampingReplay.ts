@@ -1,5 +1,21 @@
-import { DAMPING_PROTOCOL, phaseSettle, recordingDuration } from '../config/dampingProtocol';
+import {
+  BACKGROUND_ANALYSIS_VERSION,
+  DAMPING_PROTOCOL,
+  LEGACY_DAMPING_PROTOCOL,
+  LEGACY_PAIRED_ANALYSIS_VERSION,
+  PAIRED_ANALYSIS_VERSION,
+  isPairedAnalysisVersion,
+  isPairedProtocol,
+  dampingProtocolForPlatform,
+  phaseSettle,
+  recordingDuration,
+} from '../config/dampingProtocol';
 import { buildAndroidWaveformRequest } from './androidVibration';
+import {
+  buildIOSHapticPattern,
+  buildPairedIOSHapticPattern,
+  matchesIOSHapticPattern,
+} from './iosVibration';
 import type { DampingConfig, DampingSession, SensorSample } from '../types/damping';
 import { createDampingSession, type DampingSeed } from './dampingController';
 import { isFiniteNumber, phaseAtActual, reanalyzeDamping } from './dampingSignal';
@@ -35,6 +51,7 @@ export function syntheticDampingSeed(): DampingSeed {
 }
 
 export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): DampingSession {
+  if (isPairedProtocol(config)) return createPairedExample(config);
   const s = createDampingSession(syntheticDampingSeed(), new Date().toISOString(), config);
   const duration = recordingDuration(config);
   s.session.status = 'completed';
@@ -146,13 +163,237 @@ const record = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
 const nullable = (v: unknown) => v === null || isFiniteNumber(v);
 
+function createPairedExample(config: DampingConfig): DampingSession {
+  const s = createDampingSession(syntheticDampingSeed(), new Date().toISOString(), config);
+  s.session.status = 'completed';
+  s.session.actual_duration_ms = 31000;
+  s.session.ended_at_utc = new Date(Date.parse(s.session.started_at_utc) + 31000).toISOString();
+  for (const p of s.phases) {
+    p.actual_start_ms = p.planned_start_ms;
+    p.actual_end_ms = p.planned_end_ms;
+    p.summary_start_ms = p.planned_end_ms - 2000;
+    p.summary_end_ms = p.planned_end_ms;
+    p.completed = true;
+    s.events.push({
+      type: 'phase_transition',
+      actual_ms: p.planned_start_ms,
+      planned_ms: p.planned_start_ms,
+      phase_id: p.phase_id,
+      sensor: null,
+      detail: 'synthetic; no cue or motor executed',
+    });
+  }
+  if (config.vibration_enabled !== false) {
+    Object.assign(s.vibration, {
+      duration_ms: 16000,
+      start_request_ms: s.vibration.api === 'CoreHaptics' ? 0 : 3000,
+      scheduled_start_ms: 3000,
+      scheduled_end_ms: 28000,
+      stop_request_ms: 28000,
+      start_succeeded: true,
+      stop_succeeded: true,
+    });
+    if (s.vibration.api === 'ReactNative.Vibration')
+      s.vibration.requests = config.vibration_windows!.map((w, index) => ({
+        index,
+        planned_start_ms: w.start_ms,
+        planned_end_ms: w.end_ms,
+        start_request_ms: w.start_ms,
+        end_ms: w.end_ms,
+        duration_ms: 4000,
+        pattern: 4000,
+        start_succeeded: true,
+        stop_request_ms: w.end_ms,
+        stop_succeeded: true,
+      }));
+  }
+  for (let t = 0; t < 31000; t += 10) {
+    const p = phaseAtActual(s.phases, t)!,
+      index = Math.min(3, Math.floor(t / 7000)),
+      on = p.motor_on && config.vibration_enabled !== false;
+    for (const sensor of ['accelerometer', 'gyroscope'] as const) {
+      const scale = sensor === 'accelerometer' ? 1 : 10;
+      const component = on ? [0.002, 0.0018, 0.0016, 0.0014][index] : 0.0002;
+      s.raw[sensor].push({
+        sample_id: t / 10,
+        sensor_timestamp_s: (sensor === 'accelerometer' ? 5000 : 9000) + t / 1000,
+        t_receive_ms: t,
+        x:
+          Math.SQRT2 *
+          scale *
+          component *
+          Math.sin((2 * Math.PI * (sensor === 'accelerometer' ? 35 : 29) * t) / 1000),
+        y: Math.SQRT2 * scale * (0.0002 + index * 0.0001) * Math.sin((2 * Math.PI * 2 * t) / 1000),
+        z: sensor === 'accelerometer' ? 1 : 0.01,
+        phase_id: p.phase_id,
+        valid: true,
+        reasons: [],
+      });
+    }
+  }
+  return reanalyzeDamping(s);
+}
+
+function validatePaired(s: DampingSession, fail: () => void) {
+  const c = s.config,
+    v = s.vibration,
+    android = c.vibration_mode === 'android_continuous',
+    enabled = c.vibration_enabled !== false;
+  const expected = dampingProtocolForPlatform(android ? 'android' : 'ios');
+  if (c.analysis_version === LEGACY_PAIRED_ANALYSIS_VERSION) {
+    expected.analysis_version = LEGACY_PAIRED_ANALYSIS_VERSION;
+    expected.periodic_analysis = {
+      ...expected.periodic_analysis!,
+      comparison_policy: 'report_signed_change',
+    };
+  }
+  for (const key of [
+    'protocol_version',
+    'analysis_version',
+    'recording_duration_ms',
+    'vibration_start_ms',
+    'vibration_end_ms',
+    'vibration_duration_ms',
+    'vibration_mode',
+    'off_phase_settle_ms',
+    'command_late_ms',
+    'reference_phase_id',
+    'off_pre_phase_id',
+    'off_post_phase_id',
+    'haptic_intensity',
+    'haptic_sharpness',
+    'haptic_settings_id',
+  ] as const)
+    if (c[key] !== expected[key]) return fail();
+  if (
+    !Array.isArray(c.vibration_windows) ||
+    c.vibration_windows.length !== expected.vibration_windows!.length ||
+    c.vibration_windows.some(
+      (w, i) =>
+        !record(w) ||
+        w.start_ms !== expected.vibration_windows![i].start_ms ||
+        w.end_ms !== expected.vibration_windows![i].end_ms,
+    ) ||
+    !record(c.periodic_analysis) ||
+    Object.entries(expected.periodic_analysis!).some(
+      ([key, value]) => (c.periodic_analysis as unknown as Record<string, unknown>)[key] !== value,
+    ) ||
+    c.phases.length !== 9 ||
+    s.phases.length !== 9
+  )
+    return fail();
+  for (const [i, p] of expected.phases.entries())
+    for (const actual of [c.phases[i], s.phases[i]]) {
+      if (!record(actual)) return fail();
+      for (const key of [
+        'phase_id',
+        'planned_start_ms',
+        'planned_end_ms',
+        'target_level',
+        'motor_on',
+        'pair_id',
+      ] as const)
+        if (actual[key] !== p[key]) return fail();
+    }
+  if (
+    v.api !== (enabled ? (android ? 'ReactNative.Vibration' : 'CoreHaptics') : 'none') ||
+    v.duration_s !== (enabled ? 16 : 0) ||
+    !nullable(v.duration_ms) ||
+    v.repeat !== false ||
+    v.pattern !== null ||
+    v.android_renewal !== undefined ||
+    !Array.isArray(v.requests) ||
+    v.requests.length > 4 ||
+    !Array.isArray(v.native_events) ||
+    ![
+      v.scheduled_start_ms,
+      v.scheduled_end_ms,
+      v.schedule_request_ms,
+      v.response_received_ms,
+      v.completion_received_ms,
+      v.stop_response_received_ms,
+    ].every(nullable)
+  )
+    return fail();
+  if (
+    enabled &&
+    !android &&
+    (!matchesIOSHapticPattern(v.ios_pattern, buildPairedIOSHapticPattern()) ||
+      v.intensity !== 1 ||
+      v.sharpness !== null ||
+      v.settings_id !== expected.haptic_settings_id)
+  )
+    return fail();
+  if ((!enabled || android) && v.ios_pattern !== undefined) return fail();
+  if ((!enabled || !android) && v.requests.length) return fail();
+  for (const [index, r] of v.requests.entries()) {
+    const w = c.vibration_windows![index];
+    if (
+      !record(r) ||
+      r.index !== index ||
+      r.planned_start_ms !== w.start_ms ||
+      r.planned_end_ms !== w.end_ms ||
+      !isFiniteNumber(r.start_request_ms) ||
+      r.start_request_ms < w.start_ms ||
+      r.start_request_ms >= w.end_ms ||
+      r.end_ms !== w.end_ms ||
+      r.duration_ms !== Math.ceil(w.end_ms - r.start_request_ms) ||
+      typeof r.start_succeeded !== 'boolean' ||
+      !nullable(r.stop_request_ms) ||
+      (r.stop_request_ms !== null &&
+        (r.stop_request_ms < r.start_request_ms ||
+          r.stop_request_ms > s.session.actual_duration_ms)) ||
+      ![true, false, null].includes(r.stop_succeeded)
+    )
+      return fail();
+    const expectedPattern = v.android_waveform ? [0, r.duration_ms] : r.duration_ms;
+    if (JSON.stringify(r.pattern) !== JSON.stringify(expectedPattern)) return fail();
+  }
+  if (
+    v.android_waveform !== undefined &&
+    (!android ||
+      !enabled ||
+      v.android_waveform.mode !== 'once' ||
+      v.android_waveform.segment_ms !== 8000 ||
+      v.android_waveform.pause_ms !== 0)
+  )
+    return fail();
+  for (const e of v.native_events)
+    if (
+      !record(e) ||
+      !['completed', 'stopped', 'engine_stopped', 'engine_reset', 'playback_error'].includes(
+        e.type,
+      ) ||
+      !isFiniteNumber(e.native_event_ms) ||
+      !isFiniteNumber(e.received_ms) ||
+      typeof e.playback_id !== 'string'
+    )
+      return fail();
+  if (v.native_receipt !== null) {
+    const r = v.native_receipt;
+    if (
+      !record(r) ||
+      !matchesIOSHapticPattern(r.ios_pattern, buildPairedIOSHapticPattern()) ||
+      typeof r.playback_id !== 'string' ||
+      ![
+        r.native_request_ms,
+        r.native_response_ms,
+        r.native_scheduled_start_ms,
+        r.native_scheduled_end_ms,
+      ].every(isFiniteNumber) ||
+      Math.abs(r.native_scheduled_end_ms - r.native_scheduled_start_ms - 25000) > 1
+    )
+      return fail();
+  }
+}
+
 function validateDamping(input: unknown): asserts input is DampingSession {
   const fail = () => {
     throw new Error('측정 JSON의 설정·원본·시각 형식이 올바르지 않습니다.');
   };
   if (
     !record(input) ||
-    !['3.0', '4.0'].includes(String(input.schema_version)) ||
+    !['3.0', '4.0', '5.0'].includes(String(input.schema_version)) ||
     !record(input.session) ||
     !record(input.config) ||
     !record(input.raw) ||
@@ -181,11 +422,18 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     s.planned_duration_ms > 600000 ||
     (c.recording_duration_ms ?? c.duration_ms) !== s.planned_duration_ms ||
     !['live', 'replay', 'synthetic_test'].includes(String(input.data_origin)) ||
-    input.metric_scope !== 'observed_acceleration_variation' ||
+    input.metric_scope !==
+      (input.schema_version === '5.0'
+        ? 'paired_periodic_component_comparison'
+        : 'observed_acceleration_variation') ||
     input.motor_isolation !== 'not_established' ||
-    !['accel_ac_rms_2s_fixed_baseline_v1', 'accel_ac_rms_2s_continuous_31s_v1'].includes(
-      String(input.analysis_version),
-    ) ||
+    ![
+      'accel_ac_rms_2s_fixed_baseline_v1',
+      'accel_ac_rms_2s_continuous_31s_v1',
+      BACKGROUND_ANALYSIS_VERSION,
+      LEGACY_PAIRED_ANALYSIS_VERSION,
+      PAIRED_ANALYSIS_VERSION,
+    ].includes(String(input.analysis_version)) ||
     c.analysis_version !== input.analysis_version ||
     c.protocol_version !== input.protocol_version ||
     c.window_ms !== 2000 ||
@@ -194,6 +442,20 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     !Array.isArray(c.phases) ||
     !input.phases.length ||
     input.phases.length > 30
+  )
+    return fail();
+  if ((input.schema_version === '5.0') !== isPairedAnalysisVersion(c.analysis_version))
+    return fail();
+  if (
+    c.analysis_version === BACKGROUND_ANALYSIS_VERSION &&
+    (input.schema_version !== '4.0' ||
+      !isFiniteNumber(c.background_cv_limit) ||
+      c.background_cv_limit <= 0 ||
+      !isFiniteNumber(c.background_drift_ratio_limit) ||
+      c.background_drift_ratio_limit <= 1 ||
+      c.off_pre_phase_id !== 'off_pre' ||
+      c.off_post_phase_id !== 'off_post' ||
+      c.reference_phase_id !== 'light_ref')
   )
     return fail();
   for (const k of [
@@ -280,7 +542,79 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     return fail();
   if (![input.vibration.start_request_ms, input.vibration.stop_request_ms].every(nullable))
     return fail();
+  if (c.vibration_enabled !== undefined && typeof c.vibration_enabled !== 'boolean') return fail();
+  const motorDisabled = c.vibration_enabled === false;
+  if (motorDisabled) {
+    const v = input.vibration;
+    if (
+      !['4.0', '5.0'].includes(String(input.schema_version)) ||
+      (c.analysis_version !== 'accel_ac_rms_2s_continuous_31s_v1' &&
+        !isPairedAnalysisVersion(c.analysis_version)) ||
+      v.api !== 'none' ||
+      v.duration_ms !== 0 ||
+      v.duration_s !== 0 ||
+      v.repeat !== false ||
+      v.ios_pattern !== undefined ||
+      v.android_waveform !== undefined ||
+      v.android_renewal !== undefined ||
+      v.event_type !== undefined ||
+      !Array.isArray(v.native_events) ||
+      v.native_events.length !== 0 ||
+      ![
+        v.start_request_ms,
+        v.stop_request_ms,
+        v.schedule_request_ms,
+        v.response_received_ms,
+        v.scheduled_start_ms,
+        v.scheduled_end_ms,
+        v.completion_received_ms,
+        v.stop_response_received_ms,
+        v.native_receipt,
+        v.start_succeeded,
+        v.stop_succeeded,
+        v.pattern,
+        v.interval_ms,
+        v.intensity,
+        v.sharpness,
+        v.settings_id,
+      ].every((value) => value === null)
+    )
+      return fail();
+  } else if (input.vibration.api === 'none') return fail();
+  if (input.schema_version === '5.0')
+    return validatePaired(input as unknown as DampingSession, fail);
   const renewal = input.vibration.android_renewal;
+  const iosPattern = input.vibration.ios_pattern;
+  if (iosPattern !== undefined) {
+    if (
+      input.schema_version !== '4.0' ||
+      c.vibration_mode !== 'ios_core_haptics_continuous' ||
+      input.vibration.api !== 'CoreHaptics' ||
+      !record(iosPattern) ||
+      (iosPattern.mode !== 'standard' && iosPattern.mode !== 'waveform_once') ||
+      c.vibration_duration_ms !== 25000 ||
+      input.vibration.repeat !== false ||
+      input.vibration.pattern !== null ||
+      !matchesIOSHapticPattern(iosPattern, buildIOSHapticPattern(iosPattern.mode, 25000))
+    )
+      return fail();
+    const receipt = input.vibration.native_receipt;
+    if (
+      (record(receipt) && receipt.ios_pattern !== undefined) ||
+      (iosPattern.mode === 'waveform_once' && input.vibration.start_succeeded === true)
+    ) {
+      if (
+        !record(receipt) ||
+        !matchesIOSHapticPattern(receipt.ios_pattern, buildIOSHapticPattern(iosPattern.mode, 25000))
+      )
+        return fail();
+    }
+  } else if (
+    record(input.vibration.native_receipt) &&
+    input.vibration.native_receipt.ios_pattern !== undefined
+  ) {
+    return fail();
+  }
   if (
     renewal !== undefined &&
     (!record(renewal) ||
@@ -323,29 +657,38 @@ function validateDamping(input: unknown): asserts input is DampingSession {
   }
   if (input.schema_version === '4.0') {
     const android = c.protocol_version === 'expo_desk_pinch_continuous_31s_android_v1';
-    // Replay retains the intensity used when the record was collected.
-    const recordedIntensity =
+    // Historical records keep explicitly specified sharpness and intensity.
+    const recordedSettings =
       c.haptic_settings_id === 'continuous_i0.5_s0.5_v1'
-        ? 0.5
-        : c.haptic_settings_id === DAMPING_PROTOCOL.haptic_settings_id
-          ? DAMPING_PROTOCOL.haptic_intensity
-          : null;
+        ? { intensity: 0.5, sharpness: 0.5 }
+        : c.haptic_settings_id === 'continuous_i1.0_s0.5_v1'
+          ? { intensity: 1, sharpness: 0.5 }
+          : c.haptic_settings_id === 'continuous_i1.0_sharpness_unspecified_v1'
+            ? { intensity: 1, sharpness: null }
+            : null;
     if (
-      (!android && c.protocol_version !== DAMPING_PROTOCOL.protocol_version) ||
-      c.analysis_version !== DAMPING_PROTOCOL.analysis_version ||
-      c.recording_duration_ms !== recordingDuration(DAMPING_PROTOCOL) ||
+      (!android && c.protocol_version !== LEGACY_DAMPING_PROTOCOL.protocol_version) ||
+      !['accel_ac_rms_2s_continuous_31s_v1', BACKGROUND_ANALYSIS_VERSION].includes(
+        String(c.analysis_version),
+      ) ||
+      c.recording_duration_ms !== recordingDuration(LEGACY_DAMPING_PROTOCOL) ||
       c.vibration_start_ms !== 3000 ||
       c.vibration_end_ms !== 28000 ||
       c.vibration_duration_ms !== 25000 ||
       c.off_phase_settle_ms !== 500 ||
       c.command_late_ms !== 250 ||
       c.vibration_mode !== (android ? 'android_continuous' : 'ios_core_haptics_continuous') ||
-      recordedIntensity == null ||
-      c.haptic_intensity !== recordedIntensity ||
-      c.haptic_sharpness !== 0.5 ||
-      c.phases.length !== DAMPING_PROTOCOL.phases.length ||
+      recordedSettings == null ||
+      c.haptic_intensity !== recordedSettings.intensity ||
+      c.haptic_sharpness !== recordedSettings.sharpness ||
+      (!motorDisabled &&
+        !android &&
+        (input.vibration.intensity !== recordedSettings.intensity ||
+          input.vibration.sharpness !== recordedSettings.sharpness ||
+          input.vibration.settings_id !== c.haptic_settings_id)) ||
+      c.phases.length !== LEGACY_DAMPING_PROTOCOL.phases.length ||
       input.phases.length !== c.phases.length ||
-      input.vibration.duration_s !== 25 ||
+      input.vibration.duration_s !== (motorDisabled ? 0 : 25) ||
       ![
         input.vibration.scheduled_start_ms,
         input.vibration.scheduled_end_ms,
@@ -357,7 +700,7 @@ function validateDamping(input: unknown): asserts input is DampingSession {
       !Array.isArray(input.vibration.native_events)
     )
       return fail();
-    for (const [i, p] of DAMPING_PROTOCOL.phases.entries()) {
+    for (const [i, p] of LEGACY_DAMPING_PROTOCOL.phases.entries()) {
       for (const stored of [c.phases[i], input.phases[i]]) {
         if (
           !record(stored) ||
@@ -405,7 +748,7 @@ function legacyDamping(input: unknown): DampingSession {
     analysis_version: string;
   };
   const config = {
-    ...DAMPING_PROTOCOL,
+    ...LEGACY_DAMPING_PROTOCOL,
     recording_duration_ms: undefined,
     duration_ms: old.config.duration_ms,
     analysis_version: 'accel_ac_rms_2s_fixed_baseline_v1',

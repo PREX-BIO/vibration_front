@@ -1,4 +1,9 @@
-import { DAMPING_PROTOCOL, phaseSettle, recordingDuration } from '../config/dampingProtocol';
+import {
+  DAMPING_PROTOCOL,
+  isPairedProtocol,
+  phaseSettle,
+  recordingDuration,
+} from '../config/dampingProtocol';
 import type {
   DampingConfig,
   DampingSession,
@@ -7,7 +12,15 @@ import type {
   HapticSchedule,
   HapticReceipt,
   HapticEvent,
+  IOSVibrationPreference,
 } from '../types/damping';
+import {
+  buildIOSHapticPattern,
+  buildPairedIOSHapticPattern,
+  DEFAULT_IOS_VIBRATION_PREFERENCE,
+  matchesIOSHapticPattern,
+  resolveIOSVibrationPreference,
+} from './iosVibration';
 import {
   DEFAULT_ANDROID_VIBRATION_PREFERENCE,
   selectAndroidWaveformMode,
@@ -63,6 +76,7 @@ export function createDampingSession(
   config = DAMPING_PROTOCOL,
 ): DampingSession {
   const cloned = JSON.parse(JSON.stringify(config)) as DampingConfig;
+  const enabled = config.vibration_enabled !== false;
   const emptyStats = {
     sample_count: 0,
     invalid_samples: 0,
@@ -73,10 +87,16 @@ export function createDampingSession(
     timestamp_resets: 0,
   };
   return {
-    schema_version: config.analysis_version === 'accel_ac_rms_2s_fixed_baseline_v1' ? '3.0' : '4.0',
+    schema_version: isPairedProtocol(config)
+      ? '5.0'
+      : config.analysis_version === 'accel_ac_rms_2s_fixed_baseline_v1'
+        ? '3.0'
+        : '4.0',
     protocol_version: config.protocol_version,
     analysis_version: config.analysis_version,
-    metric_scope: 'observed_acceleration_variation',
+    metric_scope: isPairedProtocol(config)
+      ? 'paired_periodic_component_comparison'
+      : 'observed_acceleration_variation',
     motor_isolation: 'not_established',
     data_origin: seed.data_origin,
     session: {
@@ -93,22 +113,39 @@ export function createDampingSession(
     setup: { ...seed.setup },
     config: cloned,
     vibration: {
-      api:
-        config.vibration_mode.startsWith('ios_') && config.vibration_mode !== 'ios_pulsed'
+      ...(enabled && config.vibration_mode === 'ios_core_haptics_continuous'
+        ? {
+            ios_pattern: isPairedProtocol(config)
+              ? buildPairedIOSHapticPattern()
+              : buildIOSHapticPattern('standard', config.vibration_duration_ms!),
+          }
+        : {}),
+      api: !enabled
+        ? 'none'
+        : config.vibration_mode.startsWith('ios_') && config.vibration_mode !== 'ios_pulsed'
           ? 'CoreHaptics'
           : 'ReactNative.Vibration',
-      duration_ms: null,
-      duration_s: config.vibration_duration_ms != null ? config.vibration_duration_ms / 1000 : null,
+      duration_ms: enabled ? null : 0,
+      duration_s: !enabled
+        ? 0
+        : config.vibration_duration_ms != null
+          ? config.vibration_duration_ms / 1000
+          : null,
       intensity:
-        config.vibration_mode === 'ios_core_haptics_continuous' ? config.haptic_intensity : null,
+        enabled && config.vibration_mode === 'ios_core_haptics_continuous'
+          ? config.haptic_intensity
+          : null,
       sharpness:
-        config.vibration_mode === 'ios_core_haptics_continuous' ? config.haptic_sharpness : null,
+        enabled && config.vibration_mode === 'ios_core_haptics_continuous'
+          ? config.haptic_sharpness
+          : null,
       settings_id:
-        config.vibration_mode === 'ios_core_haptics_continuous'
+        enabled && config.vibration_mode === 'ios_core_haptics_continuous'
           ? (config.haptic_settings_id ?? null)
           : null,
-      event_type:
-        config.vibration_mode === 'ios_core_haptics_continuous'
+      event_type: !enabled
+        ? undefined
+        : config.vibration_mode === 'ios_core_haptics_continuous'
           ? 'hapticContinuous'
           : config.vibration_mode === 'android_continuous'
             ? 'android_continuous'
@@ -129,6 +166,7 @@ export function createDampingSession(
       start_succeeded: null,
       stop_succeeded: null,
       hardware_onset_verified: false,
+      ...(isPairedProtocol(config) ? { requests: [] } : {}),
     },
     phases: cloned.phases.map((p) => ({ ...p })),
     events: [],
@@ -171,7 +209,10 @@ export class DampingController {
   private vibrationAttempted = false;
   private vibrationCancelled = false;
   private androidWaveformMode: 'once' | null = null;
+  private iosPreference: IOSVibrationPreference = DEFAULT_IOS_VIBRATION_PREFERENCE;
   private finishing = false;
+  private pairedPulseIndex = 0;
+  private pairedPulseActive: number | null = null;
   constructor(
     private ports: DampingPorts,
     private config = DAMPING_PROTOCOL,
@@ -202,9 +243,13 @@ export class DampingController {
   start(
     seed: DampingSeed,
     androidPreference: AndroidVibrationPreference = DEFAULT_ANDROID_VIBRATION_PREFERENCE,
+    iosPreference: IOSVibrationPreference = DEFAULT_IOS_VIBRATION_PREFERENCE,
+    vibrationEnabled = true,
   ) {
     if (this.snapshot.stage !== 'ready') return false;
     this.config = JSON.parse(JSON.stringify(this.config)) as DampingConfig;
+    this.config.vibration_enabled = vibrationEnabled;
+    this.iosPreference = resolveIOSVibrationPreference(iosPreference);
     this.androidWaveformMode = selectAndroidWaveformMode(
       this.config.vibration_mode === 'android_continuous' ? 'android' : 'ios',
       androidPreference,
@@ -232,8 +277,15 @@ export class DampingController {
     this.vibrationAttempted = false;
     this.vibrationCancelled = false;
     this.finishing = false;
+    this.pairedPulseIndex = 0;
+    this.pairedPulseActive = null;
     const s = createDampingSession(this.seed!, this.ports.utcNow(), this.config);
-    if (this.androidWaveformMode)
+    if (s.vibration.ios_pattern && !isPairedProtocol(this.config))
+      s.vibration.ios_pattern = buildIOSHapticPattern(
+        this.iosPreference,
+        this.config.vibration_duration_ms!,
+      );
+    if (this.config.vibration_enabled !== false && this.androidWaveformMode)
       s.vibration.android_waveform = {
         mode: this.androidWaveformMode,
         segment_ms: ANDROID_WAVEFORM_SEGMENT_MS,
@@ -243,6 +295,8 @@ export class DampingController {
     s.phases[0].summary_start_ms = phaseSettle(this.config, s.phases[0]);
     this.snapshot = { stage: 'recording', elapsed_ms: 0, countdown: 0, session: s };
     this.event('record_start', 0, 0);
+    if (this.config.vibration_enabled === false)
+      this.event('vibration_disabled', 0, null, 'motor_off_control');
     this.event('phase_transition', 0, 0, s.phases[0].cue);
     const generation = this.generation;
     for (const sensor of ['accelerometer', 'gyroscope'] as const) {
@@ -314,7 +368,10 @@ export class DampingController {
         }
       }
     }
-    if (this.config.vibration_mode === 'ios_core_haptics_continuous') {
+    if (
+      this.config.vibration_enabled !== false &&
+      this.config.vibration_mode === 'ios_core_haptics_continuous'
+    ) {
       this.vibrationAttempted = true;
       try {
         if (!this.ports.scheduleHaptics || !this.ports.subscribeHaptics)
@@ -332,9 +389,11 @@ export class DampingController {
         const receipt = this.ports.scheduleHaptics({
           playback_id: s.session.id,
           delay_ms: Math.max(0, this.config.vibration_start_ms - requested),
-          duration_ms: this.config.vibration_duration_ms!,
+          duration_ms: isPairedProtocol(this.config) ? 25000 : this.config.vibration_duration_ms!,
           intensity: this.config.haptic_intensity!,
-          sharpness: this.config.haptic_sharpness!,
+          sharpness: this.config.haptic_sharpness ?? null,
+          playback_mode: this.iosPreference,
+          ...(isPairedProtocol(this.config) ? { paired: true } : {}),
         });
         const received = this.ports.now() - this.recordStart;
         s.vibration.response_received_ms = received;
@@ -349,16 +408,30 @@ export class DampingController {
           ].every(isFiniteNumber)
         )
           throw new Error('Invalid native haptic schedule response');
+        if (
+          (isPairedProtocol(this.config) ||
+            this.iosPreference === 'waveform_once' ||
+            receipt.ios_pattern !== undefined) &&
+          !matchesIOSHapticPattern(receipt.ios_pattern, s.vibration.ios_pattern!)
+        )
+          throw new Error('Native haptic pattern does not match the selected mode');
+        if (
+          Math.abs(
+            receipt.native_scheduled_end_ms -
+              receipt.native_scheduled_start_ms -
+              (isPairedProtocol(this.config) ? 25000 : this.config.vibration_duration_ms!),
+          ) > 1
+        )
+          throw new Error('Native haptic duration does not match the protocol');
         s.vibration.native_receipt = receipt;
         // Bridge the native clock by its request anchor, retaining both raw clocks and RTT.
         s.vibration.scheduled_start_ms =
           requested + receipt.native_scheduled_start_ms - receipt.native_request_ms;
         s.vibration.scheduled_end_ms =
           requested + receipt.native_scheduled_end_ms - receipt.native_request_ms;
-        s.vibration.duration_ms =
-          receipt.native_scheduled_end_ms - receipt.native_scheduled_start_ms;
-        if (Math.abs(s.vibration.duration_ms - this.config.vibration_duration_ms!) > 1)
-          throw new Error('Native haptic duration does not match the protocol');
+        s.vibration.duration_ms = isPairedProtocol(this.config)
+          ? 16000
+          : receipt.native_scheduled_end_ms - receipt.native_scheduled_start_ms;
         s.vibration.start_succeeded = true;
         this.event(
           'vibration_scheduled',
@@ -433,9 +506,13 @@ export class DampingController {
       this.stop('aborted', `haptic_${event.type}`);
   }
   private cancelMotor(ms: number) {
-    if (this.vibrationCancelled) return;
+    if (this.config.vibration_enabled === false || this.vibrationCancelled) return;
     this.vibrationCancelled = true;
     const s = this.snapshot.session!;
+    if (isPairedProtocol(this.config) && this.config.vibration_mode === 'android_continuous') {
+      this.stopPairedPulse(ms);
+      return;
+    }
     s.vibration.stop_request_ms = ms;
     try {
       this.ports.cancelVibration();
@@ -445,6 +522,73 @@ export class DampingController {
     } catch (error) {
       s.vibration.stop_succeeded = false;
       this.event('vibration_cancel_failed', ms, this.config.vibration_end_ms, String(error));
+    }
+  }
+  private stopPairedPulse(ms: number) {
+    if (this.pairedPulseActive === null) return;
+    const s = this.snapshot.session!,
+      r = s.vibration.requests![this.pairedPulseActive];
+    this.pairedPulseActive = null;
+    r.stop_request_ms = ms;
+    s.vibration.stop_request_ms = ms;
+    this.checkTiming(ms, r.planned_end_ms, 'vibration_stop');
+    try {
+      this.ports.cancelVibration();
+      r.stop_succeeded = true;
+      s.vibration.stop_succeeded = true;
+      s.vibration.stop_response_received_ms = this.ports.now() - this.recordStart;
+      this.event('vibration_cancel_request', ms, r.planned_end_ms, `pair=${r.index}`);
+    } catch (error) {
+      r.stop_succeeded = false;
+      s.vibration.stop_succeeded = false;
+      this.event('vibration_cancel_failed', ms, r.planned_end_ms, String(error));
+    }
+  }
+  private tickPairedAndroid(ms: number) {
+    const s = this.snapshot.session!;
+    if (
+      this.pairedPulseActive !== null &&
+      ms >= s.vibration.requests![this.pairedPulseActive].end_ms
+    )
+      this.stopPairedPulse(ms);
+    const window = this.config.vibration_windows![this.pairedPulseIndex];
+    if (!window || ms < window.start_ms) return;
+    if (ms >= window.end_ms) {
+      this.event('vibration_start_skipped', ms, window.start_ms);
+      this.stop('aborted', 'vibration_start_skipped');
+      return;
+    }
+    const remaining = Math.ceil(window.end_ms - ms);
+    const pattern = this.androidWaveformMode ? [0, remaining] : remaining;
+    const request = {
+      index: this.pairedPulseIndex++,
+      planned_start_ms: window.start_ms,
+      planned_end_ms: window.end_ms,
+      start_request_ms: ms,
+      end_ms: window.end_ms,
+      duration_ms: remaining,
+      pattern,
+      start_succeeded: false,
+      stop_request_ms: null,
+      stop_succeeded: null,
+    };
+    s.vibration.requests!.push(request);
+    this.pairedPulseActive = s.vibration.requests!.length - 1;
+    s.vibration.start_request_ms ??= ms;
+    this.checkTiming(ms, window.start_ms, 'vibration_start');
+    try {
+      this.ports.vibrate(pattern, false);
+      request.start_succeeded = true;
+      s.vibration.start_succeeded = true;
+      s.vibration.response_received_ms = this.ports.now() - this.recordStart;
+      s.vibration.scheduled_start_ms ??= ms;
+      s.vibration.scheduled_end_ms = window.end_ms;
+      s.vibration.duration_ms = (s.vibration.duration_ms ?? 0) + remaining;
+      this.event('vibration_start_request', ms, window.start_ms, JSON.stringify(request));
+    } catch (error) {
+      s.vibration.start_succeeded = false;
+      this.event('vibration_start_failed', ms, window.start_ms, String(error));
+      this.stop('aborted', 'vibration_start_failed');
     }
   }
   private tick() {
@@ -479,7 +623,20 @@ export class DampingController {
       this.event('phase_transition', elapsed, phase.planned_start_ms, phase.cue);
       this.checkTiming(elapsed, phase.planned_start_ms, 'phase_transition');
     }
-    if (!this.vibrationAttempted && elapsed >= this.config.vibration_start_ms) {
+    if (
+      isPairedProtocol(this.config) &&
+      this.config.vibration_enabled !== false &&
+      this.config.vibration_mode === 'android_continuous'
+    ) {
+      this.tickPairedAndroid(elapsed);
+      if (this.snapshot.stage !== 'recording') return;
+    }
+    if (
+      !isPairedProtocol(this.config) &&
+      this.config.vibration_enabled !== false &&
+      !this.vibrationAttempted &&
+      elapsed >= this.config.vibration_start_ms
+    ) {
       this.vibrationAttempted = true;
       const remaining = this.config.vibration_end_ms - elapsed;
       const request = this.androidWaveformMode
@@ -525,6 +682,8 @@ export class DampingController {
     }
     // iOS ends on its native schedule; allow its completion event to arrive before cleanup.
     if (
+      !isPairedProtocol(this.config) &&
+      this.config.vibration_enabled !== false &&
       elapsed >= this.config.vibration_end_ms &&
       this.config.vibration_mode !== 'ios_core_haptics_continuous'
     ) {
@@ -568,7 +727,7 @@ export class DampingController {
   stop(status: 'completed' | 'aborted' = 'aborted', reason: string | null = 'user_stop') {
     if (this.snapshot.stage === 'countdown') {
       try {
-        this.ports.cancelVibration();
+        if (this.config.vibration_enabled !== false) this.ports.cancelVibration();
       } catch {
         /* No record yet. */
       }
@@ -581,8 +740,14 @@ export class DampingController {
     this.finishing = true;
     const ms = this.ports.now() - this.recordStart,
       s = this.snapshot.session!;
-    if (status === 'completed' && s.schema_version === '4.0') {
-      const ios = this.config.protocol_version === 'expo_desk_pinch_continuous_31s_v1';
+    if (
+      status === 'completed' &&
+      s.schema_version !== '3.0' &&
+      this.config.vibration_enabled !== false
+    ) {
+      const ios =
+        this.config.protocol_version === 'expo_desk_pinch_continuous_31s_v1' ||
+        this.config.protocol_version === 'expo_paired_off_on_31s_ios_v1';
       if (
         ios &&
         (this.config.vibration_mode !== 'ios_core_haptics_continuous' ||
