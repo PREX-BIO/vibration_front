@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  DAMPING_PROTOCOL,
-  dampingProtocolForPlatform,
+  PAIRED_DAMPING_PROTOCOL,
+  pairedDampingProtocolForPlatform: dampingProtocolForPlatform,
   vibrationIntervals,
 } = require('../.test-build/config/dampingProtocol.js');
 const {
-  createDampingExample,
+  createDampingExample: createExample,
   syntheticDampingSeed,
   importDamping,
 } = require('../.test-build/lib/dampingReplay.js');
@@ -19,6 +19,7 @@ const {
 } = require('../.test-build/lib/continuousVibrationDriver.js');
 const { serializeSession } = require('../.test-build/lib/sessionJson.js');
 const { pairedReductionMarks, pairedResultAtTime } = require('../.test-build/lib/dampingChart.js');
+const createDampingExample = (config = PAIRED_DAMPING_PROTOCOL) => createExample(config);
 const near = (a, b, tolerance = 1e-8) =>
   assert.ok(a !== null && Math.abs(a - b) < tolerance, `${a} != ${b}`);
 
@@ -213,7 +214,38 @@ test('the reference rhythm stays fixed when later stages contain a larger differ
   const r = reanalyzeDamping(s).paired;
   near(r.references.accelerometer.frequency_hz, 35);
   near(r.pairs[3].sensors.accelerometer.on.periodic_rms, 0.0014);
+  assert.ok(r.pairs[3].sensors.accelerometer.on.axis_ac_rms[1] > 0.019);
+  near(r.pairs[3].sensors.accelerometer.on.axis_periodic_rms[1], 0);
   near(r.pairs[3].sensors.accelerometer.reduction_pct, demoReduction[3]);
+});
+
+test('OFF and ON retain device-axis amplitudes separately for each sensor and reproduce the combined RMS', () => {
+  const s = createDampingExample();
+  for (const sensor of ['accelerometer', 'gyroscope']) {
+    const frequency = sensor === 'accelerometer' ? 35 : 29;
+    for (const sample of s.raw[sensor]) {
+      const t = sample.t_receive_ms;
+      if (t < 21000 || t >= 28000) continue;
+      const amplitudes = t < 24000 ? [0.006, 0.002, 0] : [0.002, 0, 0.008];
+      for (const [i, axis] of ['x', 'y', 'z'].entries()) {
+        sample[axis] =
+          i + Math.SQRT2 * amplitudes[i] * Math.sin((2 * Math.PI * frequency * t) / 1000 + i);
+      }
+    }
+  }
+  const { sensors } = reanalyzeDamping(s).paired.pairs[3];
+  for (const r of Object.values(sensors)) {
+    for (const [window, expected] of [
+      [r.off, [0.006, 0.002, 0]],
+      [r.on, [0.002, 0, 0.008]],
+    ]) {
+      for (const metric of ['ac_rms', 'periodic_rms']) {
+        const axes = window['axis_' + metric];
+        expected.forEach((value, i) => near(axes[i], value));
+        near(Math.hypot(...axes), window[metric]);
+      }
+    }
+  }
 });
 
 test('changes during settling and the release record do not enter any paired denominator', () => {
@@ -237,6 +269,9 @@ test('partial/live records cannot read future ON samples and completed pairs sur
   s.session.actual_duration_ms = 6500;
   let r = summarizeDamping(s, []).paired;
   assert.equal(r.references.accelerometer.status, 'pending');
+  assert.equal(r.pairs[0].sensors.accelerometer.on.axis_ac_rms, null);
+  assert.equal(r.pairs[0].sensors.accelerometer.off.axis_periodic_rms, null);
+  assert.ok(r.pairs[0].sensors.accelerometer.off.axis_ac_rms);
   assert.equal(r.pairs[0].sensors.accelerometer.reduction_pct, null);
   s.session.actual_duration_ms = 14000;
   r = summarizeDamping(s, []).paired;
@@ -257,6 +292,8 @@ test('a missing OFF invalidates only the affected estimate and retains the measu
   );
   const r = reanalyzeDamping(s).paired;
   assert.equal(r.pairs[3].sensors.accelerometer.off.status, 'invalid');
+  assert.equal(r.pairs[3].sensors.accelerometer.off.axis_ac_rms, null);
+  assert.equal(r.pairs[3].sensors.accelerometer.off.axis_periodic_rms, null);
   assert.equal(r.pairs[3].sensors.accelerometer.periodic_difference, null);
   assert.equal(r.pairs[3].sensors.accelerometer.reduction_pct, null);
   assert.equal(r.pairs[3].sensors.accelerometer.estimated_periodic_rms, null);
@@ -296,6 +333,13 @@ test('paired JSON retains raw data and recalculates every derived field; malform
     const s = createDampingExample(dampingProtocolForPlatform(platform));
     const saved = JSON.parse(serializeSession(s));
     saved.paired.references.accelerometer.frequency_hz = 1;
+    // Paired JSON exported before per-axis window summaries were added.
+    for (const pair of saved.paired.pairs)
+      for (const sensor of Object.values(pair.sensors))
+        for (const window of [sensor.off, sensor.on]) {
+          delete window.axis_ac_rms;
+          delete window.axis_periodic_rms;
+        }
     const replay = importDamping(saved);
     assert.deepEqual(replay.raw, s.raw);
     assert.deepEqual(replay.paired, s.paired);

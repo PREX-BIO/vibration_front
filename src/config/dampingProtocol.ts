@@ -120,7 +120,7 @@ const pairedRows = PAIRED_LEVELS.flatMap((level, i) => [
     planned_end_ms: i * 7000 + 7000,
   },
 ]);
-export const DAMPING_PROTOCOL: DampingConfig = {
+export const PAIRED_DAMPING_PROTOCOL: DampingConfig = {
   ...LEGACY_DAMPING_PROTOCOL,
   protocol_version: 'expo_paired_off_on_31s_ios_v1',
   analysis_version: PAIRED_ANALYSIS_VERSION,
@@ -162,6 +162,182 @@ export const DAMPING_PROTOCOL: DampingConfig = {
   })),
 };
 
+export const LEGACY_RAMP_ANALYSIS_VERSION = 'ramp_axis_components_25s_v1';
+export const RAMP_ANALYSIS_VERSION = 'ramp_axis_components_30s_v1';
+export const isRampAnalysisVersion = (version: unknown) =>
+  version === RAMP_ANALYSIS_VERSION || version === LEGACY_RAMP_ANALYSIS_VERSION;
+export const isRampProtocol = (config: DampingConfig) =>
+  isRampAnalysisVersion(config.analysis_version);
+
+const LEGACY_RAMP_PROTOCOL: DampingConfig = {
+  ...LEGACY_DAMPING_PROTOCOL,
+  protocol_version: 'continuous_pinch_ramp_25s_ios_v1',
+  analysis_version: LEGACY_RAMP_ANALYSIS_VERSION,
+  recording_duration_ms: 25000,
+  vibration_start_ms: 0,
+  vibration_end_ms: 25000,
+  vibration_duration_ms: 25000,
+  phase_settle_ms: 0,
+  off_phase_settle_ms: 0,
+  hop_ms: 500,
+  reference_phase_id: null,
+  off_pre_phase_id: null,
+  off_post_phase_id: null,
+  component_analysis: {
+    method: 'floating_mean_sinusoid_rms',
+    start_hz: 0.5,
+    step_hz: 0.5,
+    max_hz: 45,
+  },
+  phases: [
+    {
+      phase_id: 'pinch_ramp',
+      target_level: 'pinch',
+      motor_on: true,
+      cue: '가볍게 접촉한 상태에서 서서히 더 강하게 집으세요',
+      effort_cue: '일정한 속도로 힘을 높여 종료 시점에 강하게 집으세요.',
+      planned_start_ms: 0,
+      planned_end_ms: 25000,
+      actual_start_ms: null,
+      actual_end_ms: null,
+      summary_start_ms: null,
+      summary_end_ms: null,
+      completed: false,
+    },
+  ],
+};
+
+const RAMP_PROTOCOL: DampingConfig = {
+  ...LEGACY_RAMP_PROTOCOL,
+  protocol_version: 'pinch_ramp_15s_on_15s_off_ios_v1',
+  analysis_version: RAMP_ANALYSIS_VERSION,
+  recording_duration_ms: 30000,
+  vibration_end_ms: 15000,
+  vibration_duration_ms: 15000,
+  phases: [
+    {
+      ...LEGACY_RAMP_PROTOCOL.phases[0],
+      phase_id: 'pinch_ramp_on',
+      planned_end_ms: 15000,
+    },
+    {
+      ...LEGACY_RAMP_PROTOCOL.phases[0],
+      phase_id: 'pinch_ramp_off',
+      motor_on: false,
+      cue: '계속 서서히 힘을 높이세요',
+      planned_start_ms: 15000,
+      planned_end_ms: 30000,
+    },
+  ],
+};
+
+export const LEGACY_GYRO_Z_ANALYSIS_VERSION = 'gyro_z_ac_rms_untouched_reference_24s_v1';
+export const GYRO_Z_ANALYSIS_VERSION = 'gyro_z_ac_rms_contact_reference_27s_v1';
+export const isGyroZProtocol = (config: DampingConfig) =>
+  config.analysis_version === GYRO_Z_ANALYSIS_VERSION ||
+  config.analysis_version === LEGACY_GYRO_Z_ANALYSIS_VERSION;
+export const VIBRATION_ONLY_ANALYSIS_VERSION = 'vibration_only_on_off_axis_rms_20s_v1';
+export const isVibrationOnlyProtocol = (config: DampingConfig) =>
+  config.analysis_version === VIBRATION_ONLY_ANALYSIS_VERSION;
+export const usesAxisComponents = (config: DampingConfig) =>
+  isRampProtocol(config) || isGyroZProtocol(config) || isVibrationOnlyProtocol(config);
+
+const LEGACY_GYRO_PROTOCOL: DampingConfig = {
+  ...LEGACY_RAMP_PROTOCOL,
+  protocol_version: 'gyro_z_four_levels_24s_ios_v1',
+  analysis_version: LEGACY_GYRO_Z_ANALYSIS_VERSION,
+  recording_duration_ms: 24000,
+  vibration_end_ms: 24000,
+  vibration_duration_ms: 24000,
+  phase_settle_ms: 1000,
+  reference_phase_id: 'untouched',
+  phases: [
+    {
+      phase_id: 'untouched',
+      target_level: 'untouched' as const,
+      cue: '무접촉 · 손을 떼고 유지',
+      effort_cue: '휴대폰을 받침에 그대로 두세요.',
+    },
+    ...PAIRED_LEVELS.slice(1).map((level) => ({
+      phase_id: level.id,
+      target_level: level.target,
+      cue: level.cue,
+      effort_cue: level.effort,
+    })),
+  ].map((p, i) => ({
+    ...LEGACY_RAMP_PROTOCOL.phases[0],
+    ...p,
+    planned_start_ms: i * 6000,
+    planned_end_ms: (i + 1) * 6000,
+  })),
+};
+
+export const DAMPING_PROTOCOL: DampingConfig = {
+  ...LEGACY_GYRO_PROTOCOL,
+  protocol_version: 'gyro_z_contact_27s_ios_v1',
+  analysis_version: GYRO_Z_ANALYSIS_VERSION,
+  recording_duration_ms: 27000,
+  vibration_start_ms: 3000,
+  vibration_end_ms: 27000,
+  off_pre_phase_id: 'contact_quiet',
+  reference_phase_id: 'contact_ref',
+  phases: [
+    {
+      ...LEGACY_GYRO_PROTOCOL.phases[0],
+      phase_id: 'contact_quiet',
+      target_level: 'contact',
+      motor_on: false,
+      cue: '단순 접촉 유지 · 무진동',
+      effort_cue: '누르지 말고 양쪽 손가락을 그대로 대세요.',
+      planned_start_ms: 0,
+      planned_end_ms: 3000,
+    },
+    ...LEGACY_GYRO_PROTOCOL.phases.map((phase, index) => ({
+      ...phase,
+      ...(index === 0
+        ? {
+            phase_id: 'contact_ref',
+            target_level: 'contact' as const,
+            cue: '단순 접촉 유지 · 진동 ON',
+            effort_cue: '진동이 켜져도 같은 자세와 힘을 유지하세요.',
+          }
+        : {}),
+      planned_start_ms: phase.planned_start_ms + 3000,
+      planned_end_ms: phase.planned_end_ms + 3000,
+    })),
+  ],
+};
+
+const VIBRATION_ONLY_PROTOCOL: DampingConfig = {
+  ...LEGACY_DAMPING_PROTOCOL,
+  protocol_version: 'vibration_only_10s_on_10s_off_ios_v1',
+  analysis_version: VIBRATION_ONLY_ANALYSIS_VERSION,
+  recording_duration_ms: 20000,
+  vibration_start_ms: 0,
+  vibration_end_ms: 10000,
+  vibration_duration_ms: 10000,
+  phase_settle_ms: 0,
+  off_phase_settle_ms: 0,
+  hop_ms: 500,
+  reference_phase_id: null,
+  off_pre_phase_id: null,
+  off_post_phase_id: null,
+  phases: [true, false].map((on, i) => ({
+    phase_id: on ? 'vibration_on' : 'vibration_off',
+    target_level: 'untouched',
+    motor_on: on,
+    cue: on ? '진동 ON' : '진동 OFF',
+    effort_cue: '휴대폰을 놓은 상태로 유지하세요.',
+    planned_start_ms: i * 10000,
+    planned_end_ms: (i + 1) * 10000,
+    actual_start_ms: null,
+    actual_end_ms: null,
+    summary_start_ms: null,
+    summary_end_ms: null,
+    completed: false,
+  })),
+};
+
 export function supportsDampingMeasurement(platform: string) {
   return platform === 'ios' || platform === 'android';
 }
@@ -175,20 +351,38 @@ function platformProtocol(platform: string, base: DampingConfig): DampingConfig 
       : {}),
     protocol_version:
       platform === 'android'
-        ? isPairedProtocol(base)
-          ? 'expo_paired_off_on_31s_android_v1'
-          : 'expo_desk_pinch_continuous_31s_android_v1'
+        ? usesAxisComponents(base)
+          ? base.protocol_version.replace('_ios_', '_android_')
+          : isPairedProtocol(base)
+            ? 'expo_paired_off_on_31s_android_v1'
+            : 'expo_desk_pinch_continuous_31s_android_v1'
         : base.protocol_version,
     vibration_mode: platform === 'android' ? 'android_continuous' : 'ios_core_haptics_continuous',
   };
 }
 export const dampingProtocolForPlatform = (platform: string) =>
   platformProtocol(platform, DAMPING_PROTOCOL);
+export const vibrationOnlyProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, VIBRATION_ONLY_PROTOCOL);
+export const legacyGyroProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, LEGACY_GYRO_PROTOCOL);
+export const rampProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, RAMP_PROTOCOL);
+export const legacyRampProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, LEGACY_RAMP_PROTOCOL);
+export const pairedDampingProtocolForPlatform = (platform: string) =>
+  platformProtocol(platform, PAIRED_DAMPING_PROTOCOL);
 export const legacyDampingProtocolForPlatform = (platform: string) =>
   platformProtocol(platform, LEGACY_DAMPING_PROTOCOL);
 
 export const phaseLabel = (phase: DampingPhase) =>
   ({
+    untouched: '무접촉',
+    contact_quiet: '무진동',
+    contact_ref: '단순 접촉',
+    low: '약하게',
+    medium: '중간',
+    high: '강하게',
     contact_off: '가볍게 접촉 · OFF',
     contact_on: '가볍게 접촉 · ON',
     low_off: '약하게 집기 · OFF',

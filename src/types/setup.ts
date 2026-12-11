@@ -13,8 +13,8 @@ export type MeasurementEnvironment = {
 };
 
 export type DampingSetup = {
-  hand: 'right';
-  pinch_type: 'thumb_index';
+  hand: 'right' | 'none';
+  pinch_type: 'thumb_index' | 'none';
   /** Legacy desk field. Floor measurements have no table material. */
   table_material: string | null;
   case_on: boolean;
@@ -23,6 +23,6 @@ export type DampingSetup = {
   case_material?: CaseMaterial;
   surface_type?: SurfaceType;
   surface_material?: SurfaceMaterial;
-  contact_points: 'right_thumb_left_index_midpoints';
+  contact_points: 'right_thumb_left_index_midpoints' | 'none';
   note: string;
 };

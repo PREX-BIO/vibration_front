@@ -13,14 +13,22 @@ const {
 } = require('../.test-build/lib/dampingReplay.js');
 const createDampingExample = (config = DAMPING_PROTOCOL) => createExample(config);
 const {
+  analyzeDampingWindow,
   vectorStats,
   reductionPct,
   reanalyzeDamping,
+  summarizeDamping,
   sensorWindow,
   quantile,
   phaseAtActual,
 } = require('../.test-build/lib/dampingSignal.js');
-const { nearestFrame, plotSegments } = require('../.test-build/lib/dampingChart.js');
+const {
+  gripPhaseBands,
+  gripWindowLabel,
+  motionAxisPoints,
+  nearestFrame,
+  plotSegments,
+} = require('../.test-build/lib/dampingChart.js');
 const { serializeSession, sessionFilename } = require('../.test-build/lib/sessionJson.js');
 const { createReplay } = require('../.test-build/lib/replay.js');
 const near = (a, b) => assert.ok(a !== null && Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -609,7 +617,7 @@ test('v4 JSON roundtrip reproduces all features, baseline and summaries; source 
   assert.deepEqual(r.features, s.features);
   assert.deepEqual(r.summary, s.summary);
   assert.deepEqual(r.baseline, s.baseline);
-  assert.match(sessionFilename(r), /^damping_\d{8}T\d{6}Z_[\w-]+\.json$/);
+  assert.match(sessionFilename(r), /^synthetic_full_\d{8}T\d{9}Z\.json$/);
 });
 test('legacy 35 second imports stay 35 seconds, retain original data, and have no invented gyroscope', () => {
   const old = createReplay(),
@@ -1314,4 +1322,500 @@ test('sharpness omission is recorded while historical explicit sharpness and int
     mutate(changed);
     assert.throws(() => importDamping(changed));
   }
+});
+
+const {
+  rampProtocolForPlatform: rampForPlatform,
+  legacyRampProtocolForPlatform,
+} = require('../.test-build/config/dampingProtocol.js');
+
+test('30-second ramp records 15 seconds with one vibration request and 15 seconds without on both platforms', () => {
+  for (const platform of ['ios', 'android']) {
+    for (const preference of ['standard', 'waveform_once']) {
+      const r = rig({}, syntheticDampingSeed(), rampForPlatform(platform));
+      r.controller.start(r.seed, preference, preference);
+      r.tick(2999);
+      assert.equal(r.controller.getSnapshot().stage, 'countdown');
+      r.tick(3000);
+      r.sample(3000);
+      r.tick(17999);
+      r.sample(17999);
+      r.tick(18000);
+      assert.equal(r.controller.getSnapshot().stage, 'recording');
+      assert.equal(r.finished.length, 0);
+      if (platform === 'android') assert.equal(r.log.filter((v) => v === 'cancel').length, 1);
+      else assert.equal(r.controller.getSnapshot().session.vibration.completion_received_ms, 15000);
+      r.sample(18000);
+      r.sample(32990);
+      r.sample(33001); // Beyond the acquisition endpoint.
+      r.tick(33010);
+      const [s] = r.finished;
+      assert.equal(s.session.status, 'completed');
+      assert.equal(s.session.actual_duration_ms, 30000);
+      assert.equal(s.schema_version, '6.0');
+      assert.deepEqual(
+        s.phases.map((p) => [p.phase_id, p.actual_start_ms, p.actual_end_ms]),
+        [
+          ['pinch_ramp_on', 0, 15000],
+          ['pinch_ramp_off', 15000, 30000],
+        ],
+      );
+      assert.deepEqual(
+        s.raw.accelerometer.map((p) => p.t_receive_ms),
+        [0, 14999, 15000, 29990],
+      );
+      assert.deepEqual(
+        s.raw.accelerometer.map((p) => p.phase_id),
+        ['pinch_ramp_on', 'pinch_ramp_on', 'pinch_ramp_off', 'pinch_ramp_off'],
+      );
+      assert.equal(s.paired, undefined);
+      assert.equal(s.vibration.scheduled_end_ms, 15000);
+      if (platform === 'ios') {
+        assert.equal(r.hapticRequests.length, 1);
+        assert.equal(r.hapticRequests[0].duration_ms, 15000);
+        assert.equal(r.hapticRequests[0].delay_ms, 0);
+        assert.equal(r.hapticRequests[0].paired, undefined);
+      } else {
+        const requests = r.log.filter((c) => c && typeof c === 'object');
+        assert.equal(requests.length, 1);
+        assert.deepEqual(
+          requests[0].pattern,
+          preference === 'standard' ? 15000 : [0, 8000, 0, 7000],
+        );
+      }
+      assert.deepEqual(importDamping(JSON.parse(serializeSession(s))).raw, s.raw);
+    }
+  }
+});
+
+test('legacy 25-second ramp clips acquisition at the endpoint while a delayed native completion is received', () => {
+  let nativeEvent;
+  const r = rig(
+    {
+      subscribeHaptics: (cb) => {
+        nativeEvent = cb;
+        return () => {};
+      },
+    },
+    syntheticDampingSeed(),
+    legacyRampProtocolForPlatform('ios'),
+  );
+  r.controller.start(r.seed);
+  r.tick(3000);
+  r.tick(28010);
+  assert.equal(r.finished.length, 0);
+  r.sample(28020);
+  nativeEvent({ type: 'completed', playback_id: r.seed.id, native_event_ms: 928000, detail: null });
+  r.tick(28100);
+  assert.equal(r.finished[0].session.status, 'completed');
+  assert.equal(r.finished[0].session.actual_duration_ms, 25000);
+  assert.equal(r.finished[0].raw.accelerometer.length, 0);
+  assert.equal(
+    importDamping(JSON.parse(serializeSession(r.finished[0]))).config.recording_duration_ms,
+    25000,
+  );
+});
+
+test('ramp preserves the raw tail and completed windows of an interrupted motor-off control', () => {
+  const r = rig({}, syntheticDampingSeed(), rampForPlatform('ios'));
+  r.controller.start(r.seed, 'standard', 'standard', false);
+  r.tick(3000);
+  for (let ms = 3000; ms <= 5360; ms += 10) r.sample(ms);
+  r.controller.stop();
+  const s = r.finished[0];
+  assert.equal(s.session.status, 'aborted');
+  assert.equal(s.session.actual_duration_ms, 2360);
+  assert.equal(s.raw.accelerometer.length, 237);
+  assert.equal(s.features.length, 1);
+  assert.equal(s.vibration.api, 'none');
+  assert.deepEqual(importDamping(JSON.parse(serializeSession(s))).features, s.features);
+});
+
+test('ramp resolves independent XYZ frequencies, signed data and window amplitudes after JSON replay', () => {
+  const s = createExample(rampForPlatform('ios'));
+  assert.equal(s.features.length, 57);
+  const window = s.features.find((f) => f.window_end_ms === 15000).accel;
+  assert.equal(s.features.find((f) => f.window_end_ms === 15500).context, 'phase_transition');
+  assert.equal(s.features.find((f) => f.window_end_ms === 17000).context, 'motor_off');
+  assert.equal(
+    s.features.at(-1).accel.spectrum.find((b) => b.frequency_hz === 26).axis_rms_g[1],
+    0,
+  );
+  const peaks = [0, 1, 2].map((axis) =>
+    window.spectrum.reduce((a, b) => (a.axis_rms_g[axis] >= b.axis_rms_g[axis] ? a : b)),
+  );
+  assert.deepEqual(
+    peaks.map((p) => p.frequency_hz),
+    [10, 26, 8],
+  );
+  near(peaks[0].axis_rms_g[0], 0.002);
+  near(peaks[2].axis_rms_g[2], 0.004 / Math.sqrt(2));
+  near(
+    window.axis_peak_to_peak_g[0],
+    Math.max(
+      ...s.raw.accelerometer
+        .filter((r) => r.t_receive_ms >= 13000 && r.t_receive_ms < 15000)
+        .map((r) => r.x),
+    ) -
+      Math.min(
+        ...s.raw.accelerometer
+          .filter((r) => r.t_receive_ms >= 13000 && r.t_receive_ms < 15000)
+          .map((r) => r.x),
+      ),
+  );
+  assert.ok(s.raw.accelerometer.some((v) => v.x < 0));
+  assert.ok(
+    peaks[1].axis_rms_g[1] >
+      s.features[0].accel.spectrum.find((b) => b.frequency_hz === 26).axis_rms_g[1],
+  );
+  assert.equal(s.baseline.valid, false);
+  assert.ok(s.features.every((f) => f.accel.reduction_pct === null));
+  const input = JSON.parse(serializeSession(s));
+  input.features[0].accel.spectrum = [];
+  assert.deepEqual(importDamping(input).features, s.features);
+  input.config.component_analysis.step_hz = 0;
+  assert.throws(() => importDamping(input), /JSON/);
+});
+
+test('ramp spectrum omits unsupported high frequencies and does not bridge missing sensor data', () => {
+  const s = createExample(rampForPlatform('ios'));
+  s.raw.accelerometer = s.raw.accelerometer.filter(
+    (r, i) => i % 2 === 0 && (r.t_receive_ms < 4000 || r.t_receive_ms >= 6000),
+  );
+  const replay = reanalyzeDamping(s);
+  const bins = replay.features[0].accel.spectrum;
+  assert.ok(bins.length > 0 && bins.at(-1).frequency_hz < 25);
+  const gap = replay.features.find((f) => f.window_end_ms === 6000).accel;
+  assert.equal(gap.spectrum, null);
+  assert.equal(gap.axis_peak_to_peak_g, null);
+  assert.equal(gap.axis_ac_rms_g, null);
+});
+
+test('ramp gyroscope preserves angular units for live windows and rebuilds old JSON from raw rotations', () => {
+  const input = JSON.parse(serializeSession(createExample(rampForPlatform('ios'))));
+  for (const f of input.features) {
+    delete f.gyro.axis_peak_to_peak_rad_s;
+    delete f.gyro.spectrum;
+  }
+  const replay = importDamping(input);
+  const { gyro } = replay.features[0];
+  near(gyro.axis_ac_rms_rad_s[0], 0.03 / Math.SQRT2);
+  near(gyro.axis_peak_to_peak_rad_s[0], 0.06);
+  near(gyro.axis_peak_to_peak_rad_s[1], 0.04);
+  near(gyro.axis_peak_to_peak_rad_s[2], 0);
+  near(gyro.mean_rad_s[2], 0.015);
+  near(gyro.spectrum.find((b) => b.frequency_hz === 5).axis_rms_rad_s[0], 0.03 / Math.SQRT2);
+  near(gyro.spectrum.find((b) => b.frequency_hz === 12.5).axis_rms_rad_s[1], 0.02 / Math.SQRT2);
+  near(replay.features.at(-1).gyro.axis_ac_rms_rad_s[1], 0);
+  assert.ok(gyro.spectrum.at(-1).frequency_hz < 25);
+  assert.equal(replay.features[0].accel.spectrum.at(-1).frequency_hz, 45);
+
+  replay.session.status = 'recording';
+  const live = analyzeDampingWindow(replay, 2000).gyro;
+  assert.deepEqual(live.axis_peak_to_peak_rad_s, gyro.axis_peak_to_peak_rad_s);
+  assert.equal(live.spectrum, undefined);
+  replay.raw.gyroscope = [];
+  const missing = analyzeDampingWindow(replay, 2000);
+  assert.equal(missing.gyro.axis_peak_to_peak_rad_s, null);
+  assert.equal(missing.gyro.spectrum, null);
+  assert.deepEqual(missing.accel.axis_ac_rms_g, replay.features[0].accel.axis_ac_rms_g);
+});
+
+const {
+  dampingProtocolForPlatform: gyroZProtocol,
+  legacyGyroProtocolForPlatform: legacyGyro,
+} = require('../.test-build/config/dampingProtocol.js');
+
+test('default protocol records 3 seconds of quiet contact then four 6-second holds under one continuous command', () => {
+  for (const platform of ['ios', 'android']) {
+    for (const mode of ['standard', 'waveform_once']) {
+      const r = rig({}, syntheticDampingSeed(), gyroZProtocol(platform));
+      assert.equal(r.controller.start(r.seed, mode, mode, false), false);
+      assert.ok(r.controller.start(r.seed, mode, mode));
+      r.tick(2999);
+      assert.equal(r.controller.getSnapshot().stage, 'countdown');
+      r.tick(3000);
+      r.tick(5999);
+      if (platform === 'android')
+        assert.equal(r.log.filter((v) => v && typeof v === 'object').length, 0);
+      for (const t of [6000, 12000, 18000, 24000, 30000]) r.tick(t);
+      const [s] = r.finished;
+      assert.equal(s.session.status, 'completed');
+      assert.equal(s.config.vibration_duration_ms, 24000);
+      assert.deepEqual(
+        s.phases.map((p) => [p.phase_id, p.actual_start_ms, p.actual_end_ms, p.motor_on]),
+        [
+          ['contact_quiet', 0, 3000, false],
+          ['contact_ref', 3000, 9000, true],
+          ['low', 9000, 15000, true],
+          ['medium', 15000, 21000, true],
+          ['high', 21000, 27000, true],
+        ],
+      );
+      if (platform === 'ios') {
+        assert.equal(r.hapticRequests.length, 1);
+        assert.equal(r.hapticRequests[0].duration_ms, 24000);
+        assert.equal(r.hapticRequests[0].delay_ms, 3000);
+      } else {
+        assert.deepEqual(
+          r.log.filter((v) => v && typeof v === 'object').map((v) => v.pattern),
+          [mode === 'standard' ? 24000 : [0, 8000, 0, 8000, 0, 8000]],
+        );
+      }
+      assert.equal(importDamping(JSON.parse(serializeSession(s))).schema_version, '8.0');
+      r.controller.settle(s);
+      const updatesAtFinish = r.snapshots.length;
+      for (let t = 30250; t <= 35000; t += 250) r.tick(t);
+      assert.equal(r.snapshots.length, updatesAtFinish);
+      assert.equal(r.finished.length, 1);
+      assert.equal(r.timers.size, 0);
+    }
+  }
+});
+
+test('grip bands follow delivered cues, clip a partial recording, and identify windows crossing a cue', () => {
+  const r = rig({}, syntheticDampingSeed(), legacyGyro('ios'));
+  r.controller.start(r.seed);
+  for (const t of [3000, 9300, 15100, 16600]) r.tick(t);
+  const active = r.controller.getSnapshot().session;
+  const bands = gripPhaseBands(active);
+  assert.deepEqual(
+    bands.map((b) => [b.label, b.start, b.end]),
+    [
+      ['무접촉', 0, 6300],
+      ['약하게', 6300, 12100],
+      ['중간', 12100, 13600],
+    ],
+  );
+  assert.equal(gripWindowLabel(active, { window_start_ms: 4300, window_end_ms: 6300 }), '무접촉');
+  assert.equal(gripWindowLabel(active, { window_start_ms: 6300, window_end_ms: 8300 }), '약하게');
+  assert.equal(
+    gripWindowLabel(active, { window_start_ms: 11000, window_end_ms: 13000 }),
+    '약하게 → 중간',
+  );
+  r.controller.stop();
+  assert.deepEqual(gripPhaseBands(r.finished[0]), bands);
+  assert.deepEqual(gripPhaseBands({ ...active, config: rampForPlatform('ios') }), []);
+});
+
+test('Z damping compares signed changes of Z alone against untouched reference and replays from raw samples', () => {
+  const s = createExample(legacyGyro('ios'));
+  const input = JSON.parse(serializeSession(s));
+  for (const p of input.raw.gyroscope) {
+    p.x = 2;
+    p.y = p.sample_id % 2 ? -8 : 8;
+    if (p.phase_id === 'medium') p.z *= 3;
+    if (p.phase_id === 'high' && p.t_receive_ms < 19000) p.z += p.y;
+  }
+  input.raw.accelerometer = [];
+  input.gyro_z_damping.phases[1].reduction_pct = 999;
+  const replay = importDamping(input);
+  const result = replay.gyro_z_damping;
+  near(result.reference_ac_rms_rad_s, 0.04 / Math.SQRT2);
+  for (const [i, expected] of [0, 25, -50, 75].entries())
+    near(result.phases[i].reduction_pct, expected);
+  assert.ok(result.phases.every((p) => p.ac_rms_rad_s.valid_frames === 7));
+  const referenceMissing = structuredClone(input);
+  referenceMissing.raw.gyroscope = input.raw.gyroscope.filter((p) => p.phase_id !== 'untouched');
+  assert.ok(
+    importDamping(referenceMissing).gyro_z_damping.phases.every((p) => p.reduction_pct === null),
+  );
+  for (const p of input.raw.gyroscope) if (p.phase_id === 'untouched') p.z = 0;
+  assert.ok(importDamping(input).gyro_z_damping.phases.every((p) => p.reduction_pct === null));
+});
+
+test('partial gyro-Z sessions keep completed stages and withhold the unfinished grip', () => {
+  const r = rig({}, syntheticDampingSeed(), legacyGyro('ios'));
+  r.controller.start(r.seed);
+  for (let t = 3000; t <= 16300; t += 10) {
+    if (t % 100 === 0) r.tick(t);
+    r.sample(t, 'gyroscope', { z: Math.cos((2 * Math.PI * t) / 100) });
+  }
+  r.controller.stop();
+  const [s] = r.finished;
+  assert.equal(s.session.status, 'aborted');
+  const p = s.gyro_z_damping.phases;
+  near(p[1].reduction_pct, 0);
+  assert.ok(p.slice(2).every((row) => row.reduction_pct === null));
+  assert.deepEqual(importDamping(JSON.parse(serializeSession(s))).gyro_z_damping, s.gyro_z_damping);
+});
+
+test('contact baseline survives import of historical microphone-enabled motion recordings', () => {
+  const s = createExample(gyroZProtocol('ios'));
+  assert.equal(s.config.reference_phase_id, 'contact_ref');
+  near(s.gyro_z_damping.reference_ac_rms_rad_s, 0.04 / Math.SQRT2);
+  assert.equal(s.gyro_z_damping.phases[0].reduction_pct, null);
+  near(s.gyro_z_damping.phases.at(-1).reduction_pct, 75);
+  assert.equal('microphone' in s, false);
+  const old = {
+    ...s,
+    microphone: { input: 'builtInMic', issue: null, spectrum: null },
+    microphone_summary: null,
+  };
+  const replay = importDamping(old);
+  assert.deepEqual(replay.gyro_z_damping, s.gyro_z_damping);
+  assert.deepEqual(replay.raw, s.raw);
+  assert.equal('microphone' in replay, false);
+  assert.equal('microphone_summary' in replay, false);
+  assert.equal(old.microphone.input, 'builtInMic');
+});
+
+test('live raw plots preserve single-sample signed peaks, gravity and gaps before the first RMS window', () => {
+  const r = rig({}, syntheticDampingSeed(), gyroZProtocol('android'));
+  r.controller.start(r.seed);
+  r.tick(3000);
+  for (let i = 0; i < 10; i++) {
+    const timestamp = (i < 5 ? i : i + 50) / 100;
+    r.sample(3010 + i * 10, 'accelerometer', {
+      timestamp,
+      x: i === 3 ? -0.4 : 0.01,
+      y: 0.02,
+      z: 1,
+    });
+    r.sample(3010 + i * 10, 'gyroscope', {
+      timestamp,
+      x: 0.03,
+      y: -0.05,
+      z: i === 5 ? 0.7 : -0.02,
+    });
+  }
+  r.tick(3110);
+  const s = r.snapshots.at(-1).session;
+  assert.equal(s.features.length, 0);
+  for (const sensor of ['accelerometer', 'gyroscope']) {
+    for (const [axis, key] of ['x', 'y', 'z'].entries()) {
+      const points = motionAxisPoints(s, sensor, axis, 'raw');
+      assert.deepEqual(
+        points.map((p) => [p.t, p.value]),
+        s.raw[sensor].map((p) => [p.t_receive_ms, p[key]]),
+      );
+      assert.equal(points[5].breakBefore, true);
+      assert.equal(
+        plotSegments(
+          points,
+          (v) => v,
+          (v) => v,
+          s.config.max_receive_gap_ms,
+        ).length,
+        2,
+      );
+      assert.deepEqual(motionAxisPoints(s, sensor, axis, 'raw', 41), points.slice(4));
+      assert.deepEqual(motionAxisPoints(s, sensor, axis, 'rms'), []);
+    }
+  }
+});
+
+test('motion charts read each stored axis RMS at the window end with mg and rad/s units and preserve missing windows', () => {
+  const s = createExample(gyroZProtocol('ios'));
+  s.features[1].gyro.axis_ac_rms_rad_s = null;
+  for (const axis of [0, 1, 2]) {
+    assert.deepEqual(
+      motionAxisPoints(s, 'accelerometer', axis, 'rms').map((p) => [p.t, p.value]),
+      s.features.map((f) => [f.window_end_ms, f.accel.axis_ac_rms_g[axis] * 1000]),
+    );
+    assert.deepEqual(
+      motionAxisPoints(s, 'gyroscope', axis, 'rms').map((p) => p.value),
+      s.features.map((f) => f.gyro.axis_ac_rms_rad_s?.[axis] ?? null),
+    );
+  }
+});
+
+const { vibrationOnlyProtocolForPlatform } = require('../.test-build/config/dampingProtocol.js');
+
+test('export name uses the editable model, recorded measurement mode and UTC start time', () => {
+  const session = createExample(vibrationOnlyProtocolForPlatform('ios'));
+  session.session.started_at_utc = '2026-12-11T14:41:49.123+09:00';
+  session.device = { ...session.device, os: 'ios', detected_model: 'iPhone16,1', model: null };
+  assert.equal(sessionFilename(session), 'iPhone16,1_vibration-only_20261211T054149123Z.json');
+  session.device.model = '  Lab / iPhone  ';
+  assert.equal(sessionFilename(session), 'Lab-iPhone_vibration-only_20261211T054149123Z.json');
+  session.config = dampingProtocolForPlatform('android');
+  session.device = { ...session.device, os: 'android', model: '한글', detected_model: 'SM-S928N' };
+  assert.equal(sessionFilename(session), 'SM-S928N_full_20261211T054149123Z.json');
+  session.device.detected_model = null;
+  assert.equal(sessionFilename(session), 'unknown-model_full_20261211T054149123Z.json');
+});
+for (const platform of ['ios', 'android']) {
+  for (const mode of ['standard', 'waveform_once']) {
+    test(`vibration only: ${platform} ${mode} records 10s ON and 10s OFF and replays signed comparisons on all axes`, () => {
+      const r = rig({}, syntheticDampingSeed(), vibrationOnlyProtocolForPlatform(platform));
+      assert.ok(r.controller.start(r.seed, mode, mode));
+      r.tick(3000);
+      for (let ms = 0; ms < 20000; ms += 10) {
+        if (ms % 100 === 0) r.tick(3000 + ms);
+        const sign = ms % 20 === 0 ? 1 : -1;
+        const v = ms < 10000 ? [4, 1, 3] : [2, 3, 3];
+        r.sample(3000 + ms, 'accelerometer', {
+          x: (sign * v[0]) / 1000,
+          y: (sign * v[1]) / 1000,
+          z: 1 + (sign * v[2]) / 1000,
+        });
+        r.sample(3000 + ms, 'gyroscope', { x: sign * v[2], y: sign * v[0], z: sign * v[1] });
+      }
+      r.tick(23000);
+      const [s] = r.finished;
+      assert.equal(s.schema_version, '9.0');
+      assert.equal(s.session.status, 'completed');
+      assert.equal(s.session.actual_duration_ms, 20000);
+      assert.equal(s.vibration.scheduled_start_ms, 0);
+      assert.equal(s.vibration.scheduled_end_ms, 10000);
+      assert.equal(s.setup.contact_points, 'none');
+      assert.deepEqual(
+        s.phases.map((p) => [p.motor_on, p.actual_start_ms, p.actual_end_ms]),
+        [
+          [true, 0, 10000],
+          [false, 10000, 20000],
+        ],
+      );
+      const commands = r.log.filter((x) => typeof x === 'object');
+      assert.equal(commands.length, 1);
+      assert.deepEqual(
+        commands[0].pattern,
+        platform === 'android' && mode === 'waveform_once' ? [0, 8000, 0, 2000] : 10000,
+      );
+      const stats = s.vibration_only_comparison;
+      for (const [sensor, diff] of [
+        ['accelerometer', [0.002, -0.002, 0]],
+        ['gyroscope', [0, 2, -2]],
+      ]) {
+        assert.equal(s.raw[sensor].length, 2000);
+        diff.forEach((v, i) => near(stats[sensor].difference_on_minus_off[i], v));
+      }
+      const replay = importDamping(JSON.parse(serializeSession(s)));
+      assert.deepEqual(replay.vibration_only_comparison, stats);
+      assert.equal(r.timers.size + r.listeners.accelerometer.size + r.listeners.gyroscope.size, 0);
+    });
+  }
+}
+test('vibration-only comparison keeps raw samples and withholds missing or incomplete comparisons per sensor', () => {
+  const r = rig({}, syntheticDampingSeed(), vibrationOnlyProtocolForPlatform('android'));
+  r.controller.start(r.seed);
+  for (let t = 3000; t <= 15500; t += 10) {
+    if (t % 100 === 0) r.tick(t);
+    r.sample(t, 'accelerometer');
+  }
+  r.controller.stop();
+  const s = importDamping(r.finished[0]);
+  assert.equal(s.session.status, 'aborted');
+  assert.ok(s.vibration_only_comparison.accelerometer.on);
+  assert.equal(s.vibration_only_comparison.accelerometer.off, null);
+  assert.equal(s.vibration_only_comparison.accelerometer.difference_on_minus_off, null);
+  assert.equal(s.vibration_only_comparison.gyroscope.on, null);
+  assert.equal(s.raw.accelerometer.length, 1251);
+});
+
+test('vibration-only medians exclude windows crossing the native switch even when the phase cue is on time', () => {
+  const s = createExample(vibrationOnlyProtocolForPlatform('ios'));
+  s.vibration.scheduled_start_ms = 40;
+  s.vibration.scheduled_end_ms = 10040;
+  s.vibration.stop_request_ms = 20000;
+  const frames = s.features.map((f) => {
+    const v = f.window_end_ms / 1000;
+    return { ...f, accel: { ...f.accel, axis_ac_rms_g: [v, v, v] } };
+  });
+  const stats = summarizeDamping(s, frames).vibration_only_comparison.accelerometer;
+  // Whole ON windows end at 2.5..10 s, whole OFF windows at 12.5..20 s.
+  assert.deepEqual(stats.on, [6.25, 6.25, 6.25]);
+  assert.deepEqual(stats.off, [16.25, 16.25, 16.25]);
+  assert.deepEqual(stats.difference_on_minus_off, [-10, -10, -10]);
 });

@@ -2,6 +2,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 
 import {
+  exportSessionId,
   type ExportSession,
   type SavedFile,
   serializeSession,
@@ -16,7 +17,12 @@ export async function pickSessionJson(): Promise<string | null> {
 }
 
 export async function saveSession(session: ExportSession): Promise<SavedFile> {
-  const directory = new Directory(Paths.document, 'damping-sessions');
+  // Replayed sessions can share the same model, mode and original measurement time.
+  const directory = new Directory(
+    Paths.document,
+    'damping-sessions',
+    `session-${encodeURIComponent(exportSessionId(session))}`,
+  );
   directory.create({ idempotent: true, intermediates: true });
   const filename = sessionFilename(session);
   const file = new File(directory, filename);
@@ -35,6 +41,6 @@ export async function shareSession(file: SavedFile, _session: ExportSession) {
   await Sharing.shareAsync(file.uri, {
     mimeType: 'application/json',
     UTI: 'public.json',
-    dialogTitle: '진동 신호 감소율 기록 공유',
+    dialogTitle: '진동 측정 기록 공유',
   });
 }

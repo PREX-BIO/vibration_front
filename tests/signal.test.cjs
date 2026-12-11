@@ -216,7 +216,7 @@ test('JSON raw-data recalculation reproduces all features and summaries', () => 
   assert.equal(parsed.data_origin, 'replay');
   assert.equal(parsed.raw_samples.length, 3500);
   assert.equal(parsed.features.length, 346);
-  assert.match(sessionFilename(parsed), /^pinch_[0-9TZ]+_[\w-]+\.json$/);
+  assert.match(sessionFilename(parsed), /^synthetic_full_\d{8}T\d{9}Z\.json$/);
 });
 test('graph breaks at missing windows and never interpolates them', () => {
   const features = createReplay().features.filter((f) => f.end_ms >= 10000 && f.end_ms <= 10400);

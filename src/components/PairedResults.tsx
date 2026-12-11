@@ -1,7 +1,13 @@
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { ThemeColors } from '@/constants/theme';
 import { nearestFrame, pairedResultAtTime } from '@/lib/dampingChart';
-import type { DampingSession, FeatureFrame, PairedSensorResult, SensorName } from '@/types/damping';
+import type {
+  Axis3,
+  DampingSession,
+  FeatureFrame,
+  PairedSensorResult,
+  SensorName,
+} from '@/types/damping';
 
 const number = (value: number | null, scale = 1) =>
   value === null ? '—' : Number((value * scale).toPrecision(4)).toString();
@@ -32,6 +38,40 @@ const reasonLabels: Record<string, string> = {
   on_power_below_off: 'ON이 같은 힘의 OFF보다 작아 진동량 추정 불가',
   corrected_reference_unavailable: '가벼운 접촉의 보정값이 없거나 0이라 감소율 계산 불가',
 };
+
+function AxisTable({
+  title,
+  rows,
+  colors,
+}: {
+  title: string;
+  rows: { label: string; values: Axis3 | null; scale?: number }[];
+  colors: ThemeColors;
+}) {
+  return (
+    <View style={[styles.pair, { borderColor: colors.border }]}>
+      <Text style={[styles.label, { color: colors.text }]}>{title}</Text>
+      <View style={styles.row}>
+        <View style={styles.axisLabel} />
+        {['X', 'Y', 'Z'].map((axis) => (
+          <Text key={axis} style={[styles.axisNumber, { color: colors.secondaryText }]}>
+            {axis}
+          </Text>
+        ))}
+      </View>
+      {rows.map(({ label, values, scale }) => (
+        <View key={label} style={styles.row}>
+          <Text style={[styles.axisLabel, { color: colors.text }]}>{label}</Text>
+          {[0, 1, 2].map((i) => (
+            <Text key={i} style={[styles.axisNumber, { color: colors.text }]}>
+              {number(values?.[i] ?? null, scale)}
+            </Text>
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
 
 export function PairedResults({
   session,
@@ -96,57 +136,65 @@ export function PairedResults({
           <Text style={[styles.small, { color: colors.secondaryText }]}>
             가벼운 접촉 0% 기준 · 양수는 감소, 음수는 증가
           </Text>
-          <View style={[styles.pair, { borderColor: colors.border }]}>
-            <View style={styles.row}>
-              <Text style={[styles.tableCell, { color: colors.secondaryText }]}>손 동작</Text>
-              <Text style={[styles.tableNumber, { color: colors.acceleration }]}>가속도</Text>
-              <Text style={[styles.tableNumber, { color: colors.angularVelocity }]}>각속도</Text>
-            </View>
-            {analysis.pairs.map((item) => (
-              <Pressable
-                key={item.pair_id}
-                disabled={
-                  !onSelect ||
-                  item.sensors.accelerometer.on.end_ms > session.session.actual_duration_ms
-                }
-                accessibilityRole={onSelect ? 'button' : 'text'}
-                accessibilityState={{ selected: pair.pair_id === item.pair_id }}
-                onPress={() => {
-                  const frame = nearestFrame(
-                    session.features,
-                    item.sensors.accelerometer.on.end_ms,
-                  );
-                  if (frame) onSelect?.(frame.frame_id);
-                }}
-                style={[
-                  styles.tableRow,
-                  {
-                    backgroundColor:
-                      pair.pair_id === item.pair_id ? colors.surfaceMuted : colors.surface,
-                  },
-                ]}
-              >
-                <Text style={[styles.tableCell, { color: colors.text }]}>{item.label}</Text>
-                {(['accelerometer', 'gyroscope'] as const).map((sensor) => (
-                  <Text
-                    key={sensor}
-                    style={[
-                      styles.tableNumber,
-                      {
-                        color:
-                          sensor === 'accelerometer' ? colors.acceleration : colors.angularVelocity,
-                      },
-                    ]}
-                  >
-                    {item.sensors[sensor].on.status === 'pending'
-                      ? '수집 중'
-                      : percentage(item.sensors[sensor].reduction_pct)}
-                  </Text>
-                ))}
-              </Pressable>
-            ))}
-          </View>
         </>
+      )}
+      {(!control || onSelect) && (
+        <View style={[styles.pair, { borderColor: colors.border }]}>
+          <View style={styles.row}>
+            <Text style={[styles.tableCell, { color: colors.secondaryText }]}>손 동작</Text>
+            <Text style={[styles.tableNumber, { color: colors.acceleration }]}>
+              {control ? '둘째 구간 mg' : '가속도'}
+            </Text>
+            <Text style={[styles.tableNumber, { color: colors.angularVelocity }]}>
+              {control ? '둘째 구간 rad/s' : '각속도'}
+            </Text>
+          </View>
+          {analysis.pairs.map((item) => (
+            <Pressable
+              key={item.pair_id}
+              disabled={
+                !onSelect ||
+                item.sensors.accelerometer.on.end_ms > session.session.actual_duration_ms
+              }
+              accessibilityRole={onSelect ? 'button' : 'text'}
+              accessibilityState={{ selected: pair.pair_id === item.pair_id }}
+              onPress={() => {
+                const frame = nearestFrame(session.features, item.sensors.accelerometer.on.end_ms);
+                if (frame) onSelect?.(frame.frame_id);
+              }}
+              style={[
+                styles.tableRow,
+                {
+                  backgroundColor:
+                    pair.pair_id === item.pair_id ? colors.surfaceMuted : colors.surface,
+                },
+              ]}
+            >
+              <Text style={[styles.tableCell, { color: colors.text }]}>{item.label}</Text>
+              {(['accelerometer', 'gyroscope'] as const).map((sensor) => (
+                <Text
+                  key={sensor}
+                  style={[
+                    styles.tableNumber,
+                    {
+                      color:
+                        sensor === 'accelerometer' ? colors.acceleration : colors.angularVelocity,
+                    },
+                  ]}
+                >
+                  {item.sensors[sensor].on.status === 'pending'
+                    ? '수집 중'
+                    : control
+                      ? number(
+                          item.sensors[sensor].on.ac_rms,
+                          sensor === 'accelerometer' ? 1000 : 1,
+                        )
+                      : percentage(item.sensors[sensor].reduction_pct)}
+                </Text>
+              ))}
+            </Pressable>
+          ))}
+        </View>
       )}
       <Text style={[styles.small, { color: colors.secondaryText }]}>
         {control
@@ -162,6 +210,44 @@ export function PairedResults({
           ? `전체 변동 구간 ${cursor.window_start_ms / 1000}–${cursor.window_end_ms / 1000}초`
           : '최근 2초의 표본을 모으는 중입니다.'}
       </Text>
+      <AxisTable
+        title="축별 전체 변동 · AC RMS"
+        colors={colors}
+        rows={[
+          { label: '가속도 (mg)', values: cursor?.accel.axis_ac_rms_g ?? null, scale: 1000 },
+          { label: '각속도 (rad/s)', values: cursor?.gyro.axis_ac_rms_rad_s ?? null },
+        ]}
+      />
+      {onSelect &&
+        (['accelerometer', 'gyroscope'] as const).map((sensor) => {
+          const { off, on } = pair.sensors[sensor];
+          const scale = sensor === 'accelerometer' ? 1000 : 1;
+          const first = control ? '첫 구간' : 'OFF';
+          const second = control ? '둘째 구간' : 'ON';
+          const contact = analysis.pairs[0].sensors[sensor].on;
+          return (
+            <AxisTable
+              key={sensor}
+              title={
+                pair.label + ' · ' + (sensor === 'accelerometer' ? '가속도 (mg)' : '각속도 (rad/s)')
+              }
+              colors={colors}
+              rows={[
+                { label: first + ' 전체', values: off.axis_ac_rms, scale },
+                { label: second + ' 전체', values: on.axis_ac_rms, scale },
+                { label: first + ' 주기', values: off.axis_periodic_rms, scale },
+                { label: second + ' 주기', values: on.axis_periodic_rms, scale },
+                { label: '접촉 ' + second + ' 주기', values: contact.axis_periodic_rms, scale },
+              ]}
+            />
+          );
+        })}
+      {onSelect && (
+        <Text style={[styles.small, { color: colors.secondaryText }]}>
+          전체는 축별 AC RMS, 주기는 센서별 접촉 기준 주파수에서 관측한 RMS입니다. 마지막 행은
+          가벼운 접촉 단계의 비교값입니다.
+        </Text>
+      )}
     </View>
   );
 }
@@ -301,6 +387,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   tableCell: { flex: 1.2, fontSize: 13, paddingLeft: 4 },
+  axisLabel: { flex: 1.7, fontSize: 13 },
+  axisNumber: { flex: 1, fontSize: 13, textAlign: 'right', fontVariant: ['tabular-nums'] },
   tableNumber: { flex: 1, fontSize: 15, fontWeight: '600', textAlign: 'right', paddingRight: 4 },
   body: { fontSize: 14, lineHeight: 21 },
   small: { fontSize: 12, lineHeight: 18 },

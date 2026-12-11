@@ -20,7 +20,7 @@ export type IOSHapticPattern = {
 };
 export type DampingPhase = {
   phase_id: string;
-  target_level: 'off' | 'settle' | 'contact' | 'low' | 'medium' | 'higher' | 'pinch';
+  target_level: 'off' | 'settle' | 'contact' | 'low' | 'medium' | 'higher' | 'pinch' | 'untouched';
   effort_cue: string;
   cue: string;
   planned_start_ms: number;
@@ -49,6 +49,12 @@ export type DampingConfig = {
     'ios_pulsed' | 'ios_continuous' | 'ios_core_haptics_continuous' | 'android_continuous';
   vibration_duration_ms?: number;
   vibration_windows?: { start_ms: number; end_ms: number }[];
+  component_analysis?: {
+    method: 'floating_mean_sinusoid_rms';
+    start_hz: number;
+    step_hz: number;
+    max_hz: number;
+  };
   periodic_analysis?: {
     method: 'floating_mean_sinusoid_least_squares_v1';
     search_min_hz: number;
@@ -83,9 +89,9 @@ export type DampingConfig = {
   /** Present in background-corrected analysis v2; heuristic quality limits, not confidence levels. */
   background_cv_limit?: number;
   background_drift_ratio_limit?: number;
-  reference_phase_id: string;
-  off_pre_phase_id: string;
-  off_post_phase_id: string;
+  reference_phase_id: string | null;
+  off_pre_phase_id: string | null;
+  off_post_phase_id: string | null;
   phases: DampingPhase[];
 };
 export type SensorSample = {
@@ -118,6 +124,8 @@ export type FeatureFrame = {
   included_phase_ids: string[];
   baseline_id: string | null;
   accel: SensorQuality & {
+    axis_peak_to_peak_g?: Axis3 | null;
+    spectrum?: { frequency_hz: number; axis_rms_g: Axis3 }[] | null;
     mean_g: Axis3 | null;
     axis_ac_rms_g: Axis3 | null;
     ac_rms_g: number | null;
@@ -125,6 +133,8 @@ export type FeatureFrame = {
     reduction_pct: number | null;
   };
   gyro: SensorQuality & {
+    axis_peak_to_peak_rad_s?: Axis3 | null;
+    spectrum?: { frequency_hz: number; axis_rms_rad_s: Axis3 }[] | null;
     mean_rad_s: Axis3 | null;
     axis_ac_rms_rad_s: Axis3 | null;
     ac_rms_rad_s: number | null;
@@ -200,10 +210,23 @@ export type DampingEvent = {
   detail: string | null;
 };
 export type DampingSession = {
-  schema_version: '3.0' | '4.0' | '5.0';
+  schema_version: '3.0' | '4.0' | '5.0' | '6.0' | '7.0' | '8.0' | '9.0';
   protocol_version: string;
   analysis_version: string;
-  metric_scope: 'observed_acceleration_variation' | 'paired_periodic_component_comparison';
+  metric_scope:
+    | 'observed_acceleration_variation'
+    | 'paired_periodic_component_comparison'
+    | 'axis_acceleration_components'
+    | 'gyro_z_relative_damping'
+    | 'vibration_on_off_axis_comparison';
+  vibration_only_comparison?: Record<
+    SensorName,
+    {
+      on: Axis3 | null;
+      off: Axis3 | null;
+      difference_on_minus_off: Axis3 | null;
+    }
+  >;
   motor_isolation: 'not_established';
   data_origin: 'live' | 'replay' | 'synthetic_test';
   source_session_id?: string;
@@ -284,7 +307,7 @@ export type DampingSession = {
     gyroscope: SensorSample[];
   };
   baseline: {
-    baseline_id: string;
+    baseline_id: string | null;
     accel_ac_rms_g: number | null;
     source_start_ms: number | null;
     source_end_ms: number | null;
@@ -296,6 +319,15 @@ export type DampingSession = {
   features: FeatureFrame[];
   background?: BackgroundAnalysis;
   paired?: PairedAnalysis;
+  gyro_z_damping?: {
+    reference_phase_id: string;
+    reference_ac_rms_rad_s: number | null;
+    phases: {
+      phase_id: string;
+      ac_rms_rad_s: Distribution;
+      reduction_pct: number | null;
+    }[];
+  };
   summary: {
     phases: PhaseSummary[];
     off_pre: PhaseSummary | null;
@@ -354,7 +386,11 @@ export type PairedWindow = {
   quality: SensorQuality | null;
   /** Mean-removed three-axis RMS, including nonperiodic motion. Units follow the sensor. */
   ac_rms: number | null;
+  /** Device X, Y, Z, in the same units as ac_rms (g or rad/s). */
+  axis_ac_rms: Axis3 | null;
   periodic_rms: number | null;
+  /** RMS on each axis at this sensor's shared contact reference frequency. */
+  axis_periodic_rms: Axis3 | null;
   residual_rms: number | null;
   explained_power_fraction: number | null;
 };

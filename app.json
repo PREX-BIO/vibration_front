@@ -26,7 +26,8 @@
         {
           "motionPermission": "진동 측정을 위해 휴대폰의 가속도와 각속도 센서를 사용합니다."
         }
-      ]
+      ],
+      "expo-sharing"
     ],
     "experiments": {
       "typedRoutes": true

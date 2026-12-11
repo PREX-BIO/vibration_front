@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, G, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
+import { ActionButton } from './ActionButton';
 import { phaseLabel, vibrationIntervals, isPairedProtocol } from '@/config/dampingProtocol';
 import type { ThemeColors } from '@/constants/theme';
 import {
+  gripPhaseBands,
   nearestFrame,
   pairedReductionMarks,
   plotSegments,
@@ -25,11 +27,15 @@ export function TimePlot({
   session,
   colors,
   cursor,
+  cursorMs = cursor?.window_end_ms,
+  seekStepMs = session.config.hop_ms,
   reference,
   referenceLabel = '고정 기준 A₀',
   onSelect,
   maxGap = 100,
   raw = false,
+  timeRange,
+  fitValues = false,
   lineColor = colors.primary,
   markers,
   stageTicks,
@@ -39,11 +45,15 @@ export function TimePlot({
   session: DampingSession;
   colors: ThemeColors;
   cursor?: FeatureFrame;
+  cursorMs?: number;
+  seekStepMs?: number;
   reference?: number | null;
   referenceLabel?: string;
   onSelect?: (ms: number) => void;
   maxGap?: number;
   raw?: boolean;
+  timeRange?: readonly [number, number];
+  fitValues?: boolean;
   lineColor?: string;
   markers?: PairedReductionMark[];
   stageTicks?: { time: number; label: string }[];
@@ -54,11 +64,14 @@ export function TimePlot({
     session.session.actual_duration_ms,
     1,
   );
+  const gripBands = gripPhaseBands(session);
   const left = 52,
     right = 350,
-    top = 30,
+    top = gripBands.length ? 43 : 30,
     bottom = 138;
-  const x = (t: number) => left + (t / duration) * (right - left);
+  const [startMs, endMs] = timeRange ?? [0, duration];
+  const clampTime = (t: number) => Math.max(startMs, Math.min(endMs, t));
+  const x = (t: number) => left + ((t - startMs) / (endMs - startMs)) * (right - left);
   const bands = vibrationPlotBands(session);
   const seconds = (ms: number) => Number((ms / 1000).toFixed(1));
   const ranges = bands
@@ -69,15 +82,27 @@ export function TimePlot({
     : bands.length
       ? '기록 구간 전체 진동 OFF.'
       : '';
-  const values = [...points, ...(markers ?? [])].flatMap((p) =>
-    p.value !== null && Number.isFinite(p.value) ? [p.value] : [],
-  );
-  if (reference != null) values.push(reference);
-  let low = Math.min(0, ...values),
-    high = Math.max(0, ...values);
-  const span = high - low || 1;
-  if (low < 0) low -= span * 0.08;
+  let min = Infinity,
+    max = -Infinity;
+  for (const p of [...points, ...(markers ?? [])]) {
+    if (p.value !== null && Number.isFinite(p.value)) {
+      min = Math.min(min, p.value);
+      max = Math.max(max, p.value);
+    }
+  }
+  if (reference != null) {
+    min = Math.min(min, reference);
+    max = Math.max(max, reference);
+  }
+  const hasValues = Number.isFinite(min);
+  let low = fitValues && hasValues ? min : Math.min(0, min);
+  let high = fitValues && hasValues ? max : Math.max(0, max);
+  const span = high - low || (fitValues ? Math.abs(low) * 0.01 || 0.001 : 1);
+  if (fitValues || low < 0) low -= span * 0.08;
   high += span * 0.08;
+  const tickDecimals = fitValues
+    ? Math.min(8, Math.max(0, Math.ceil(-Math.log10((high - low) / 2)) + 1))
+    : undefined;
   const y = (n: number) => bottom - ((n - low) / (high - low)) * (bottom - top);
   const segments = plotSegments(points, x, y, maxGap);
   const select = (locationX: number) => {
@@ -85,21 +110,24 @@ export function TimePlot({
     const scale = Math.min(width / 366, 178 / 170);
     if (scale <= 0) return;
     const svgX = (locationX - (width - 366 * scale) / 2) / scale;
-    onSelect?.(Math.max(0, Math.min(duration, ((svgX - left) / (right - left)) * duration)));
+    onSelect?.(clampTime(startMs + ((svgX - left) / (right - left)) * (endMs - startMs)));
   };
   const selectedMark =
     cursor &&
     markers?.find(
-      (mark) => mark.startMs <= cursor.window_end_ms && cursor.window_end_ms <= mark.endMs,
+      (mark) =>
+        mark.startMs <= (gripBands.length ? cursor.window_start_ms : cursor.window_end_ms) &&
+        cursor.window_end_ms <= mark.endMs,
     );
   const boundaries = [...bands.map((band) => band.start), duration];
   const showSwitchTimes =
     session.session.status === 'completed' &&
     bands.length > 1 &&
     boundaries.every((t, i) => i === 0 || x(t) - x(boundaries[i - 1]) >= 25);
-  const tickTimes = showSwitchTimes
-    ? boundaries
-    : [0, duration / 4, duration / 2, (duration * 3) / 4, duration];
+  const tickTimes =
+    showSwitchTimes && !timeRange
+      ? boundaries
+      : [0, 0.25, 0.5, 0.75, 1].map((fraction) => startMs + fraction * (endMs - startMs));
   const ticks = stageTicks ?? tickTimes.map((time) => ({ time, label: `${seconds(time)}초` }));
   return (
     <View style={[styles.plot, { backgroundColor: colors.surface, borderColor: colors.border }]}>
@@ -111,7 +139,7 @@ export function TimePlot({
         onResponderGrant={(e) => select(e.nativeEvent.locationX)}
         onResponderMove={(e) => select(e.nativeEvent.locationX)}
         accessibilityRole={onSelect ? 'adjustable' : 'image'}
-        accessibilityLabel={`${title}. ${motorDescription} ${onSelect ? '누르거나 드래그해 같은 시간창을 선택합니다.' : '시간에 따른 관측값.'}`}
+        accessibilityLabel={`${title}. ${motorDescription} ${gripBands.map((b) => b.label + ' ' + seconds(b.start) + '–' + seconds(b.end) + '초').join(', ')} ${onSelect ? '누르거나 드래그해 같은 시간창을 선택합니다.' : '시간에 따른 관측값.'}`}
         accessibilityActions={
           onSelect
             ? [
@@ -122,21 +150,25 @@ export function TimePlot({
         }
         onAccessibilityAction={(e) =>
           onSelect?.(
-            (cursor?.window_end_ms ?? 0) + (e.nativeEvent.actionName === 'increment' ? 100 : -100),
+            clampTime(
+              (cursorMs ?? startMs) +
+                (e.nativeEvent.actionName === 'increment' ? seekStepMs : -seekStepMs),
+            ),
           )
         }
       >
         <Svg width="100%" height={178} viewBox="0 0 366 170" pointerEvents="none">
           {bands.map((band) => {
-            const startX = x(band.start),
-              bandWidth = x(band.end) - startX;
+            const startX = x(clampTime(band.start)),
+              bandWidth = x(clampTime(band.end)) - startX;
+            if (bandWidth <= 0) return null;
             return (
               <G key={band.start}>
                 <Rect
                   x={startX}
                   y={2}
                   width={bandWidth}
-                  height={bottom - 2}
+                  height={gripBands.length ? 15 : bottom - 2}
                   fill={band.on ? colors.vibrationOnBackground : colors.surfaceMuted}
                 />
                 <Line
@@ -162,10 +194,53 @@ export function TimePlot({
               </G>
             );
           })}
+          {gripBands.map((band, i) => {
+            const start = x(clampTime(band.start));
+            const width = x(clampTime(band.end)) - start;
+            if (width <= 0) return null;
+            return (
+              <G key={band.id}>
+                <Rect
+                  x={start}
+                  y={18}
+                  width={width}
+                  height={bottom - 18}
+                  fill={i % 2 ? colors.accentSoft : colors.surfaceMuted}
+                />
+                <Line
+                  x1={start}
+                  x2={start}
+                  y1={18}
+                  y2={bottom}
+                  stroke={colors.secondaryText}
+                  strokeDasharray="3 3"
+                />
+                {width >= 30 && (
+                  <SvgText
+                    x={start + width / 2}
+                    y={32}
+                    textAnchor="middle"
+                    fontSize={width < 34 ? 9 : 11}
+                    fontWeight="bold"
+                    fill={colors.text}
+                  >
+                    {band.label}
+                  </SvgText>
+                )}
+              </G>
+            );
+          })}
           {[low, (low + high) / 2, high].map((tick, i) => (
-            <ViewTick key={i} value={tick} x={left} y={y(tick)} colors={colors} />
+            <ViewTick
+              key={i}
+              value={tick}
+              decimals={tickDecimals}
+              x={left}
+              y={y(tick)}
+              colors={colors}
+            />
           ))}
-          {low < 0 && (
+          {low < 0 && high > 0 && (
             <SvgText
               x={left - 5}
               y={y(0) + 3}
@@ -217,23 +292,33 @@ export function TimePlot({
               opacity={0.1}
             />
           )}
-          {segments.map((segment, i) => (
-            <Path
-              key={i}
-              d={segment.path}
-              fill="none"
-              stroke={segment.context === 'motor_off' && !raw ? colors.secondaryText : lineColor}
-              strokeWidth={2}
-              strokeDasharray={
-                !raw && ['phase_transition', 'motor_settle'].includes(segment.context)
-                  ? '4 3'
-                  : undefined
-              }
-            />
-          ))}
+          {segments.map((segment, i) =>
+            segment.single && segment.single.value !== null ? (
+              <Circle
+                key={i}
+                cx={x(segment.single.t)}
+                cy={y(segment.single.value)}
+                r={2}
+                fill={lineColor}
+              />
+            ) : (
+              <Path
+                key={i}
+                d={segment.path}
+                fill="none"
+                stroke={segment.context === 'motor_off' && !raw ? colors.secondaryText : lineColor}
+                strokeWidth={2}
+                strokeDasharray={
+                  !raw && ['phase_transition', 'motor_settle'].includes(segment.context)
+                    ? '4 3'
+                    : undefined
+                }
+              />
+            ),
+          )}
           <Line
-            x1={x(cursor?.window_end_ms ?? session.session.actual_duration_ms)}
-            x2={x(cursor?.window_end_ms ?? session.session.actual_duration_ms)}
+            x1={x(clampTime(cursorMs ?? session.session.actual_duration_ms))}
+            x2={x(clampTime(cursorMs ?? session.session.actual_duration_ms))}
             y1={top}
             y2={bottom}
             stroke={colors.danger}
@@ -292,7 +377,7 @@ export function TimePlot({
             : `${seconds(cursor.window_end_ms)}초 · 감쇠율 분석 구간 밖`}
         </Text>
       )}
-      {!values.length && (
+      {!hasValues && (
         <Text style={[styles.small, { color: colors.secondaryText }]}>
           {markers ? '표시할 단계별 감쇠율이 없습니다.' : '유효값 없음 · 누락은 선을 끊어 표시'}
         </Text>
@@ -302,11 +387,13 @@ export function TimePlot({
 }
 function ViewTick({
   value,
+  decimals,
   x,
   y,
   colors,
 }: {
   value: number;
+  decimals?: number;
   x: number;
   y: number;
   colors: ThemeColors;
@@ -315,7 +402,9 @@ function ViewTick({
     <>
       <Line x1={x} x2={350} y1={y} y2={y} stroke={colors.border} strokeWidth={0.6} />
       <SvgText x={x - 5} y={y + 3} fill={colors.secondaryText} fontSize={11} textAnchor="end">
-        {value === 0 ? '0' : Number(value.toPrecision(3)).toString()}
+        {decimals !== undefined
+          ? Number(value.toFixed(decimals)).toString()
+          : Number(value.toPrecision(3)).toString()}
       </SvgText>
     </>
   );
@@ -379,6 +468,8 @@ export function DampingCharts({
   onSelect?: (id: number) => void;
   detail?: FeatureFrame[];
 }) {
+  const [axis, setAxis] = useState<0 | 1 | 2 | null>(null);
+  const axisLabel = axis === null ? '합성' : ['X', 'Y', 'Z'][axis];
   const corrected = usesBackgroundCorrection(session);
   const baseline = displayedBaseline(session);
   const select = onSelect
@@ -407,21 +498,45 @@ export function DampingCharts({
           points={reductionPlotPoints(session)}
         />
       )}
+      <View style={styles.axisPicker} accessibilityLabel="가속도·각속도 그래프 표시 축">
+        {([null, 0, 1, 2] as const).map((choice) => {
+          const label = choice === null ? '합성' : ['X', 'Y', 'Z'][choice];
+          return (
+            <ActionButton
+              key={label}
+              title={label}
+              colors={colors}
+              variant="secondary"
+              selected={axis === choice}
+              onPress={() => setAxis(choice)}
+            />
+          );
+        })}
+      </View>
       <TimePlot
-        title={corrected ? '배경 보정 가속도 A · mg' : '가속도 변동 A · mg (가속도 단위)'}
+        title={
+          axis !== null
+            ? `가속도 ${axisLabel}축 · AC RMS (mg)`
+            : corrected
+              ? '배경 보정 가속도 A · mg'
+              : '가속도 변동 A · mg (가속도 단위)'
+        }
         lineColor={colors.acceleration}
         session={session}
         colors={colors}
         cursor={cursor}
         onSelect={select}
-        reference={baseline === null ? null : baseline * 1000}
+        reference={axis !== null || baseline === null ? null : baseline * 1000}
         referenceLabel={corrected ? '보정 기준 A₀' : '고정 기준 A₀'}
         points={points((f) => {
-          const a = displayedAcceleration(session, f);
+          const a =
+            axis === null
+              ? displayedAcceleration(session, f)
+              : (f.accel.axis_ac_rms_g?.[axis] ?? null);
           return a === null ? null : a * 1000;
         })}
       />
-      {corrected && (
+      {corrected && axis === null && (
         <TimePlot
           title="보정 전 가속도 A · mg (기준선: 초기 OFF 배경)"
           referenceLabel="초기 OFF 배경"
@@ -439,13 +554,21 @@ export function DampingCharts({
         />
       )}
       <TimePlot
-        title={corrected ? '각속도 크기 Ω · rad/s (배경 보정 전)' : '각속도 크기 Ω · rad/s'}
+        title={
+          axis !== null
+            ? `각속도 ${axisLabel}축 · AC RMS (rad/s)`
+            : corrected
+              ? '각속도 크기 Ω · 평균 포함 RMS (rad/s, 배경 보정 전)'
+              : '각속도 크기 Ω · 평균 포함 RMS (rad/s)'
+        }
         lineColor={colors.angularVelocity}
         session={session}
         colors={colors}
         cursor={cursor}
         onSelect={select}
-        points={points((f) => f.gyro.rms_magnitude_rad_s)}
+        points={points((f) =>
+          axis === null ? f.gyro.rms_magnitude_rad_s : (f.gyro.axis_ac_rms_rad_s?.[axis] ?? null),
+        )}
       />
       <CommandTimeline session={session} colors={colors} />
       <Text style={[styles.small, { color: colors.secondaryText }]}>
@@ -621,6 +744,7 @@ export function RawSensorPlots({
   );
 }
 const styles = StyleSheet.create({
+  axisPicker: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   group: { gap: 16 },
   plot: { gap: 8, padding: 12, borderWidth: 1, borderRadius: 12 },
   label: { fontSize: 14, lineHeight: 20, fontWeight: '600' },

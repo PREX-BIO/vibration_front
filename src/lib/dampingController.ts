@@ -1,6 +1,11 @@
 import {
   DAMPING_PROTOCOL,
+  GYRO_Z_ANALYSIS_VERSION,
   isPairedProtocol,
+  isRampProtocol,
+  isGyroZProtocol,
+  isVibrationOnlyProtocol,
+  usesAxisComponents,
   phaseSettle,
   recordingDuration,
 } from '../config/dampingProtocol';
@@ -87,16 +92,30 @@ export function createDampingSession(
     timestamp_resets: 0,
   };
   return {
-    schema_version: isPairedProtocol(config)
-      ? '5.0'
-      : config.analysis_version === 'accel_ac_rms_2s_fixed_baseline_v1'
-        ? '3.0'
-        : '4.0',
+    schema_version: isVibrationOnlyProtocol(config)
+      ? '9.0'
+      : config.analysis_version === GYRO_Z_ANALYSIS_VERSION
+        ? '8.0'
+        : isGyroZProtocol(config)
+          ? '7.0'
+          : isRampProtocol(config)
+            ? '6.0'
+            : isPairedProtocol(config)
+              ? '5.0'
+              : config.analysis_version === 'accel_ac_rms_2s_fixed_baseline_v1'
+                ? '3.0'
+                : '4.0',
     protocol_version: config.protocol_version,
     analysis_version: config.analysis_version,
-    metric_scope: isPairedProtocol(config)
-      ? 'paired_periodic_component_comparison'
-      : 'observed_acceleration_variation',
+    metric_scope: isVibrationOnlyProtocol(config)
+      ? 'vibration_on_off_axis_comparison'
+      : isGyroZProtocol(config)
+        ? 'gyro_z_relative_damping'
+        : isRampProtocol(config)
+          ? 'axis_acceleration_components'
+          : isPairedProtocol(config)
+            ? 'paired_periodic_component_comparison'
+            : 'observed_acceleration_variation',
     motor_isolation: 'not_established',
     data_origin: seed.data_origin,
     session: {
@@ -110,7 +129,9 @@ export function createDampingSession(
       abort_reason: null,
     },
     device: JSON.parse(JSON.stringify(seed.device)),
-    setup: { ...seed.setup },
+    setup: isVibrationOnlyProtocol(config)
+      ? { ...seed.setup, hand: 'none', pinch_type: 'none', contact_points: 'none' }
+      : { ...seed.setup },
     config: cloned,
     vibration: {
       ...(enabled && config.vibration_mode === 'ios_core_haptics_continuous'
@@ -172,14 +193,17 @@ export function createDampingSession(
     events: [],
     raw: { units: { accelerometer: 'g', gyroscope: 'rad/s' }, accelerometer: [], gyroscope: [] },
     baseline: {
-      baseline_id: `${config.reference_phase_id}_1`,
+      baseline_id:
+        !isGyroZProtocol(config) && config.reference_phase_id
+          ? `${config.reference_phase_id}_1`
+          : null,
       accel_ac_rms_g: null,
       source_start_ms: null,
       source_end_ms: null,
       frame_ids: [],
       available_at_ms: null,
       valid: false,
-      reasons: ['baseline_unavailable'],
+      reasons: usesAxisComponents(config) ? [] : ['baseline_unavailable'],
     },
     features: [],
     summary: {
@@ -246,7 +270,11 @@ export class DampingController {
     iosPreference: IOSVibrationPreference = DEFAULT_IOS_VIBRATION_PREFERENCE,
     vibrationEnabled = true,
   ) {
-    if (this.snapshot.stage !== 'ready') return false;
+    if (
+      this.snapshot.stage !== 'ready' ||
+      ((isGyroZProtocol(this.config) || isVibrationOnlyProtocol(this.config)) && !vibrationEnabled)
+    )
+      return false;
     this.config = JSON.parse(JSON.stringify(this.config)) as DampingConfig;
     this.config.vibration_enabled = vibrationEnabled;
     this.iosPreference = resolveIOSVibrationPreference(iosPreference);
@@ -264,9 +292,12 @@ export class DampingController {
     };
     this.emit();
     const generation = this.generation;
-    this.stopTimer = this.ports.every(() => {
-      if (generation === this.generation) this.tick();
-    }, this.config.hop_ms);
+    this.stopTimer = this.ports.every(
+      () => {
+        if (generation === this.generation) this.tick();
+      },
+      Math.min(100, this.config.hop_ms),
+    );
     return true;
   }
   private begin() {
@@ -303,6 +334,13 @@ export class DampingController {
       const access = s.device.sensors[sensor];
       if (access.available === false || access.permission === 'denied') {
         this.event('sensor_unavailable', 0, null, access.permission, sensor);
+        if (
+          isVibrationOnlyProtocol(this.config) ||
+          (sensor === 'gyroscope' && isGyroZProtocol(this.config))
+        ) {
+          this.stop('aborted', sensor + '_unavailable');
+          return;
+        }
         continue;
       }
       try {
@@ -314,6 +352,7 @@ export class DampingController {
               raw = session.raw[sensor];
             const ms = this.ports.now() - this.recordStart,
               previous = raw.at(-1);
+            if (usesAxisComponents(this.config) && ms >= recordingDuration(this.config)) return;
             const timestamp = isFiniteNumber(measurement.timestamp) ? measurement.timestamp : null;
             const reasons: string[] = [];
             if (![measurement.x, measurement.y, measurement.z].every(isFiniteNumber))
@@ -362,8 +401,11 @@ export class DampingController {
       } catch (error) {
         s.device.sensors[sensor].available = false;
         this.event('sensor_subscription_failed', 0, null, String(error), sensor);
-        if (sensor === 'accelerometer') {
-          this.stop('aborted', 'accelerometer_subscription_failed');
+        if (
+          isVibrationOnlyProtocol(this.config) ||
+          sensor === (isGyroZProtocol(this.config) ? 'gyroscope' : 'accelerometer')
+        ) {
+          this.stop('aborted', sensor + '_subscription_failed');
           return;
         }
       }
@@ -376,7 +418,7 @@ export class DampingController {
       try {
         if (!this.ports.scheduleHaptics || !this.ports.subscribeHaptics)
           throw new Error(
-            '31초 측정용 네이티브 모듈이 필요합니다. Xcode에서 앱을 다시 빌드해 주세요.',
+            '연속 진동용 네이티브 모듈이 필요합니다. Xcode에서 앱을 다시 빌드해 주세요.',
           );
         this.subscriptions.push(
           this.ports.subscribeHaptics((event) => {
@@ -692,6 +734,16 @@ export class DampingController {
       this.cancelMotor(elapsed);
     }
     if (elapsed >= recordingDuration(this.config)) {
+      // Acquisition has already closed at the endpoint. Allow the iOS bridge to deliver
+      // the completion receipt before cancelling or marking an otherwise complete record.
+      if (
+        usesAxisComponents(this.config) &&
+        s.vibration.api === 'CoreHaptics' &&
+        s.vibration.start_succeeded &&
+        s.vibration.completion_received_ms == null &&
+        elapsed < (s.vibration.scheduled_end_ms ?? recordingDuration(this.config)) + 500
+      )
+        return;
       for (let i = this.phaseIndex + 1; i < s.phases.length; i++)
         this.event('phase_skipped', elapsed, s.phases[i].planned_start_ms, s.phases[i].phase_id);
       this.checkTiming(elapsed, recordingDuration(this.config), 'record_stop');
@@ -738,7 +790,10 @@ export class DampingController {
     }
     if (this.snapshot.stage !== 'recording' || this.finishing) return;
     this.finishing = true;
-    const ms = this.ports.now() - this.recordStart,
+    const clockMs = this.ports.now() - this.recordStart;
+    const ms = usesAxisComponents(this.config)
+        ? Math.min(clockMs, recordingDuration(this.config))
+        : clockMs,
       s = this.snapshot.session!;
     if (
       status === 'completed' &&
@@ -746,6 +801,7 @@ export class DampingController {
       this.config.vibration_enabled !== false
     ) {
       const ios =
+        (usesAxisComponents(this.config) && s.vibration.api === 'CoreHaptics') ||
         this.config.protocol_version === 'expo_desk_pinch_continuous_31s_v1' ||
         this.config.protocol_version === 'expo_paired_off_on_31s_ios_v1';
       if (
@@ -758,7 +814,7 @@ export class DampingController {
         reason = 'haptic_completion_unconfirmed';
       }
     }
-    this.cancelMotor(ms);
+    this.cancelMotor(clockMs);
     this.release();
     for (const sensor of ['accelerometer', 'gyroscope'] as const) {
       const last = s.raw[sensor].at(-1);

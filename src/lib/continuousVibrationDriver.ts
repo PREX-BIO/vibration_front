@@ -55,7 +55,7 @@ export function createContinuousVibrationDriver(
     if (!ios.isSupported()) throw new Error('이 기기는 연속 진동을 지원하지 않습니다.');
     if (ios.apiVersion !== 5)
       throw new Error(
-        'OFF/ON 짝 측정용 네이티브 모듈이 필요합니다. Xcode에서 앱을 다시 빌드·설치해 주세요.',
+        '연속 진동용 네이티브 모듈이 필요합니다. Xcode에서 앱을 다시 빌드·설치해 주세요.',
       );
     if (preference !== 'standard' && preference !== 'waveform_once')
       throw new Error('Invalid iOS vibration mode');

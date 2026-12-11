@@ -178,8 +178,8 @@ test('old iOS binary requires reinstall rather than silently using the previous 
       ...d.ios,
       apiVersion: version,
     });
-    assert.throws(() => output.prepare(), /OFF\/ON.*다시 빌드/);
-    assert.throws(() => output.start(800), /OFF\/ON.*다시 빌드/);
+    assert.throws(() => output.prepare(), /연속 진동.*다시 빌드/);
+    assert.throws(() => output.start(800), /연속 진동.*다시 빌드/);
   }
   assert.deepEqual(d.log, []);
 });

@@ -1,5 +1,6 @@
 import { PAIRED_LEVELS } from '../config/dampingProtocol';
 import type {
+  Axis3,
   DampingSession,
   PairedAnalysis,
   PairedSensorResult,
@@ -10,7 +11,12 @@ import type {
 import type { sensorWindow } from './dampingSignal';
 
 type Sample = SensorSample & { x: number; y: number; z: number; sensor_timestamp_s: number };
-type Fit = { periodic_rms: number; residual_rms: number; explained_power_fraction: number };
+type Fit = {
+  periodic_rms: number;
+  axis_periodic_rms: Axis3;
+  residual_rms: number;
+  explained_power_fraction: number;
+};
 type WindowData = { value: PairedWindow; samples: Sample[]; fits: Map<number, Fit> };
 const cache = new WeakMap<SensorSample[], Map<string, WindowData>>();
 export function clearPairedCache(s: DampingSession) {
@@ -46,7 +52,8 @@ export function fitPeriodicComponent(samples: Sample[], frequency: number): Fit 
   let total = 0,
     periodic = 0,
     residual = 0;
-  for (const key of ['x', 'y', 'z'] as const) {
+  const axisRms: Axis3 = [0, 0, 0];
+  for (const [axis, key] of (['x', 'y', 'z'] as const).entries()) {
     const mean = samples.reduce((sum, s) => sum + s[key], 0) / n;
     let yc = 0,
       ys = 0;
@@ -58,18 +65,24 @@ export function fitPeriodicComponent(samples: Sample[], frequency: number): Fit 
     }
     const a = (yc * ss - ys * cs) / determinant,
       b = (ys * cc - yc * cs) / determinant;
+    let axisPower = 0;
     for (let i = 0; i < n; i++) {
       const predicted = a * cos[i] + b * sin[i];
-      periodic += predicted ** 2;
+      const power = predicted ** 2;
+      periodic += power;
+      axisPower += power;
       residual += (samples[i][key] - mean - predicted) ** 2;
     }
+    axisRms[axis] = Math.sqrt(axisPower / n);
   }
   const result = {
     periodic_rms: Math.sqrt(periodic / n),
     residual_rms: Math.sqrt(residual / n),
     explained_power_fraction: total > 0 ? Math.min(1, periodic / total) : 0,
   };
-  return Object.values(result).every(Number.isFinite) ? result : null;
+  return Object.values(result).every(Number.isFinite)
+    ? { ...result, axis_periodic_rms: axisRms }
+    : null;
 }
 
 export function relativeReduction(amplitude: number | null, reference: number | null) {
@@ -110,7 +123,9 @@ export function analyzePaired(s: DampingSession, readWindow: typeof sensorWindow
       reasons: [],
       quality: null,
       ac_rms: null,
+      axis_ac_rms: null,
       periodic_rms: null,
+      axis_periodic_rms: null,
       residual_rms: null,
       explained_power_fraction: null,
     };
@@ -153,6 +168,7 @@ export function analyzePaired(s: DampingSession, readWindow: typeof sensorWindow
         reasons: reading.quality.reasons,
         quality: reading.quality,
         ac_rms: reading.stats?.ac ?? null,
+        axis_ac_rms: reading.stats?.axes ?? null,
       },
       samples: reading.quality.valid ? (selected as Sample[]) : [],
       fits: new Map(),

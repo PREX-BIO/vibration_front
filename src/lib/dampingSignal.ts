@@ -4,7 +4,12 @@ import {
   vibrationInterval,
   vibrationIntervals,
   isPairedProtocol,
+  isRampProtocol,
+  isVibrationOnlyProtocol,
+  isGyroZProtocol,
+  usesAxisComponents,
 } from '../config/dampingProtocol';
+import { axisComponents } from './axisComponents';
 import { analyzePaired, clearPairedCache } from './pairedSignal';
 import type {
   Axis3,
@@ -16,6 +21,7 @@ import type {
   Distribution,
   FeatureFrame,
   SensorQuality,
+  SensorName,
   SensorSample,
 } from '../types/damping';
 
@@ -121,7 +127,7 @@ export function sensorWindow(
     valid: reasons.size === 0 && stats !== null,
     reasons: [...reasons],
   };
-  return { quality, stats: quality.valid ? stats : null };
+  return { quality, stats: quality.valid ? stats : null, samples: selected };
 }
 
 export function phaseAtActual(phases: DampingPhase[], ms: number): DampingPhase | undefined {
@@ -151,6 +157,20 @@ export function analyzeDampingWindow(
     s.device.sensors.gyroscope.available !== false &&
       s.device.sensors.gyroscope.permission !== 'denied',
   );
+  const grid = usesAxisComponents(config) ? config.component_analysis : undefined;
+  const includeSpectrum = s.session.status !== 'recording';
+  const accel =
+    grid &&
+    axisComponents(a, grid, includeSpectrum, (frequency_hz, axis_rms_g) => ({
+      frequency_hz,
+      axis_rms_g,
+    }));
+  const gyro =
+    grid &&
+    axisComponents(g, grid, includeSpectrum, (frequency_hz, axis_rms_rad_s) => ({
+      frequency_hz,
+      axis_rms_rad_s,
+    }));
   const phases = s.phases.filter(
     (p) =>
       p.actual_start_ms !== null &&
@@ -171,7 +191,10 @@ export function analyzeDampingWindow(
     phase?.motor_on === false ||
     phase?.target_level === 'off'
       ? motorOff
-      : intervals.some((w) => start >= w.on && end <= w.off);
+      : intervals.some(
+          (w) =>
+            start >= w.on + (isGyroZProtocol(config) ? config.phase_settle_ms : 0) && end <= w.off,
+        );
   const eligible = stableTime && (s.schema_version === '3.0' || motorMatches);
   const settling =
     phases.length === 1 &&
@@ -199,6 +222,7 @@ export function analyzeDampingWindow(
     baseline_id: null,
     accel: {
       ...a.quality,
+      ...(accel && { axis_peak_to_peak_g: accel.peakToPeak, spectrum: accel.spectrum }),
       mean_g: a.stats?.mean ?? null,
       axis_ac_rms_g: a.stats?.axes ?? null,
       ac_rms_g: a.stats?.ac ?? null,
@@ -207,13 +231,14 @@ export function analyzeDampingWindow(
     },
     gyro: {
       ...g.quality,
+      ...(gyro && { axis_peak_to_peak_rad_s: gyro.peakToPeak, spectrum: gyro.spectrum }),
       mean_rad_s: g.stats?.mean ?? null,
       axis_ac_rms_rad_s: g.stats?.axes ?? null,
       ac_rms_rad_s: g.stats?.ac ?? null,
       rms_magnitude_rad_s: g.stats?.magnitude ?? null,
     },
     reduction_valid: false,
-    reduction_reasons: ['baseline_unavailable'],
+    reduction_reasons: usesAxisComponents(config) ? [] : ['baseline_unavailable'],
     context,
     summary_eligible: eligible,
   };
@@ -268,9 +293,93 @@ export function reductionPct(a: number | null, baseline: number | null): number 
   return isFiniteNumber(value) ? value : null;
 }
 
+function compareVibrationIntervals(s: DampingSession, frames: FeatureFrame[]) {
+  const motor = vibrationInterval(s);
+  const medians = (sensor: SensorName, on: boolean): Axis3 | null => {
+    const phase = s.phases.find((p) => p.motor_on === on);
+    if (!phase?.completed || motor.on === null || motor.off === null) return null;
+    const start = Math.max(phase.planned_start_ms, on ? motor.on : motor.off);
+    const end = on ? Math.min(phase.planned_end_ms, motor.off) : phase.planned_end_ms;
+    const expected =
+      1 +
+      Math.floor(
+        (phase.planned_end_ms - phase.planned_start_ms - s.config.window_ms) / s.config.hop_ms,
+      );
+    const samples: Axis3[] = [];
+    for (const f of frames) {
+      if (f.window_start_ms < start || f.window_end_ms > end) continue;
+      const values = sensor === 'accelerometer' ? f.accel.axis_ac_rms_g : f.gyro.axis_ac_rms_rad_s;
+      if (values) samples.push(values);
+    }
+    if (!samples.length || samples.length < expected * s.config.min_summary_valid_fraction)
+      return null;
+    return [0, 1, 2].map((axis) =>
+      quantile(
+        samples.map((row) => row[axis]),
+        0.5,
+      )!,
+    ) as Axis3;
+  };
+  const compare = (sensor: SensorName) => {
+    const on = medians(sensor, true);
+    const off = medians(sensor, false);
+    const difference: Axis3 | null =
+      on && off ? [on[0] - off[0], on[1] - off[1], on[2] - off[2]] : null;
+    return { on, off, difference_on_minus_off: difference };
+  };
+  return { accelerometer: compare('accelerometer'), gyroscope: compare('gyroscope') };
+}
+
 /** Same pure path for live snapshots, final saves and imported records. */
 export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): DampingSession {
-  if (isPairedProtocol(s.config)) return summarizePairedSession(s, input);
+  if (isGyroZProtocol(s.config)) {
+    const result =
+      s.session.status === 'recording'
+        ? { ...s, features: input }
+        : summarizeComponentSession(s, input);
+    const phases = s.phases.map((p) => {
+      const selection = phaseFrames(s, p, input);
+      const values = selection.selected
+        .filter((f) => f.summary_eligible && f.gyro.valid)
+        .map((f) => f.gyro.axis_ac_rms_rad_s?.[2] ?? null);
+      return {
+        phase_id: p.phase_id,
+        ac_rms_rad_s: distribution(
+          values,
+          selection.expected,
+          p.completed,
+          s.config.min_summary_valid_fraction,
+        ),
+      };
+    });
+    const referenceId = s.config.reference_phase_id!;
+    const reference = phases.find((p) => p.phase_id === referenceId)?.ac_rms_rad_s.median ?? null;
+    return {
+      ...result,
+      gyro_z_damping: {
+        reference_phase_id: referenceId,
+        reference_ac_rms_rad_s: reference,
+        phases: phases.map((p) => ({
+          ...p,
+          reduction_pct:
+            p.phase_id === s.config.off_pre_phase_id
+              ? null
+              : reductionPct(p.ac_rms_rad_s.median, reference),
+        })),
+      },
+    };
+  }
+  if (isVibrationOnlyProtocol(s.config)) {
+    if (s.session.status === 'recording') return { ...s, features: input };
+    return {
+      ...summarizeComponentSession(s, input),
+      vibration_only_comparison: compareVibrationIntervals(s, input),
+    };
+  }
+  if (isRampProtocol(s.config) && s.session.status === 'recording')
+    return { ...s, features: input };
+  if (isRampProtocol(s.config) || isPairedProtocol(s.config))
+    return summarizeComponentSession(s, input);
   const reference = s.phases.find((p) => p.phase_id === s.config.reference_phase_id)!;
   const selection = phaseFrames(s, reference, input);
   const baselineValues = selection.selected
@@ -407,8 +516,8 @@ export function summarizeDamping(s: DampingSession, input: FeatureFrame[]): Damp
 export const usesBackgroundCorrection = (s: DampingSession) =>
   s.analysis_version === BACKGROUND_ANALYSIS_VERSION;
 
-function summarizePairedSession(s: DampingSession, frames: FeatureFrame[]): DampingSession {
-  const paired = analyzePaired(s, sensorWindow);
+function summarizeComponentSession(s: DampingSession, frames: FeatureFrame[]): DampingSession {
+  const paired = isPairedProtocol(s.config) ? analyzePaired(s, sensorWindow) : undefined;
   const stats = (sensor: 'accelerometer' | 'gyroscope') => ({
     sample_count: s.raw[sensor].length,
     invalid_samples: s.raw[sensor].filter((v) => !v.valid).length,
@@ -429,19 +538,19 @@ function summarizePairedSession(s: DampingSession, frames: FeatureFrame[]): Damp
   });
   const notes: string[] = [];
   if (s.events.some((e) => e.type === 'timing_mismatch' || e.type === 'phase_skipped'))
-    notes.push('paired_timing_warning');
+    notes.push(paired ? 'paired_timing_warning' : 'ramp_timing_warning');
   if (s.session.status === 'aborted') notes.push('aborted');
   if (s.vibration.start_succeeded === false) notes.push('vibration_start_failed');
   if (s.vibration.stop_succeeded === false) notes.push('vibration_stop_failed');
   return {
     ...s,
-    paired,
+    ...(paired ? { paired } : {}),
     features: frames,
     baseline: {
       ...s.baseline,
       accel_ac_rms_g: null,
       valid: false,
-      reasons: ['paired_reference_stored_separately'],
+      reasons: paired ? ['paired_reference_stored_separately'] : [],
     },
     summary: {
       phases: [],
@@ -723,7 +832,8 @@ export function reanalyzeDamping(s: DampingSession): DampingSession {
   const frames: FeatureFrame[] = [];
   for (let end = s.config.window_ms; end <= s.session.actual_duration_ms; end += s.config.hop_ms)
     frames.push(analyzeDampingWindow(s, end));
-  return summarizeDamping(s, frames);
+  const result = summarizeDamping(s, frames);
+  return result;
 }
 
 export function detailFrames(s: DampingSession): FeatureFrame[] {

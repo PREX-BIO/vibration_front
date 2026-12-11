@@ -1,19 +1,33 @@
 import type { Session } from '../types/session';
 import type { DampingSession } from '../types/damping';
+import { isVibrationOnlyProtocol } from '../config/dampingProtocol';
 
 export type ExportSession = Session | DampingSession;
 export const exportSessionId = (session: ExportSession) =>
   'session' in session ? session.session.id : session.session_id;
 
+function filenameModel(value: string | null | undefined) {
+  if (typeof value !== 'string') return '';
+  return value
+    .normalize('NFKC')
+    .replace(/[^A-Za-z0-9,]+/g, '-')
+    .replace(/^[-,]+|[-,]+$/g, '');
+}
+
 export function sessionFilename(session: ExportSession) {
-  if ('session' in session) {
-    const date = session.session.started_at_utc.replace(/\.\d{3}Z$/, 'Z').replace(/[^0-9TZ]/g, '');
-    const id = session.session.id.replace(/[^a-zA-Z0-9_-]/g, '');
-    return `damping_${date}_${id}.json`;
-  }
-  const date = session.started_at_utc.replace(/[^0-9TZ]/g, '');
-  const id = session.session_id.replace(/[^a-zA-Z0-9_-]/g, '').slice(-12);
-  return `pinch_${date}_${id}.json`;
+  const device =
+    'session' in session
+      ? session.device
+      : { os: session.platform, model: session.device_model_note, detected_model: null };
+  const model =
+    device.os === 'synthetic'
+      ? 'synthetic'
+      : filenameModel(device.model) || filenameModel(device.detected_model) || 'unknown-model';
+  const mode =
+    'session' in session && isVibrationOnlyProtocol(session.config) ? 'vibration-only' : 'full';
+  const started = 'session' in session ? session.session.started_at_utc : session.started_at_utc;
+  const date = new Date(started).toISOString().replace(/[-:.]/g, '');
+  return `${model}_${mode}_${date}.json`;
 }
 
 export function serializeSession(session: ExportSession) {

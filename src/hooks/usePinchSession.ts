@@ -6,16 +6,12 @@ import { Accelerometer, Gyroscope } from 'expo-sensors';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, Platform } from 'react-native';
 
-import { dampingProtocolForPlatform, supportsDampingMeasurement } from '@/config/dampingProtocol';
 import {
-  DEFAULT_ANDROID_VIBRATION_PREFERENCE,
-  resolveAndroidVibrationPreference,
-  type AndroidVibrationPreference,
-} from '@/lib/androidVibration';
-import {
-  DEFAULT_IOS_VIBRATION_PREFERENCE,
-  resolveIOSVibrationPreference,
-} from '@/lib/iosVibration';
+  dampingProtocolForPlatform,
+  isVibrationOnlyProtocol,
+  supportsDampingMeasurement,
+} from '@/config/dampingProtocol';
+import { useMeasurementSettings } from './MeasurementSettings';
 import {
   prepareContinuousVibration,
   startContinuousVibration,
@@ -29,14 +25,12 @@ import { DampingController, DAMPING_INITIAL, type DampingSnapshot } from '@/lib/
 import { pickSessionJson, saveSession, shareSession } from '@/lib/sessionFile';
 import type { SavedFile } from '@/lib/sessionJson';
 import { reanalyzeDamping } from '@/lib/dampingSignal';
-import type { DampingSession, SensorAccess, IOSVibrationPreference } from '@/types/damping';
-import type { MeasurementEnvironment } from '@/types/setup';
+import type { DampingSession, SensorAccess } from '@/types/damping';
 import { createMeasurementSetup } from '@/lib/measurementSetup';
 
 const INITIAL: DampingSnapshot = DAMPING_INITIAL;
 const supportsLive = supportsDampingMeasurement(Platform.OS);
-const protocol = dampingProtocolForPlatform(Platform.OS);
-const detectedModel = Platform.OS === 'android' ? (Platform.constants.Model ?? null) : null;
+const defaultProtocol = dampingProtocolForPlatform(Platform.OS);
 
 async function sensorAccess(
   sensor: typeof Accelerometer | typeof Gyroscope,
@@ -54,25 +48,28 @@ async function sensorAccess(
 }
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-export function usePinchSession() {
+export function usePinchSession(protocol = defaultProtocol) {
+  const vibrationOnly = isVibrationOnlyProtocol(protocol);
   const [snapshot, setSnapshot] = useState(INITIAL);
   const [sensor, setSensor] = useState<'checking' | 'available' | 'unavailable'>(
     supportsLive ? 'checking' : 'unavailable',
   );
-  const [gyroAccess, setGyroAccess] = useState<SensorAccess>({ available: null, permission: null });
   const [file, setFile] = useState<SavedFile | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [vibrationEnabled, setVibrationEnabled] = useState(true);
-  const [androidVibrationSelection, setAndroidVibrationPreference] =
-    useState<AndroidVibrationPreference>(DEFAULT_ANDROID_VIBRATION_PREFERENCE);
-  const androidVibrationPreference = resolveAndroidVibrationPreference(androidVibrationSelection);
-  const [iosVibrationSelection, setIOSVibrationPreference] = useState<IOSVibrationPreference>(
-    DEFAULT_IOS_VIBRATION_PREFERENCE,
-  );
-  const iosVibrationPreference = resolveIOSVibrationPreference(iosVibrationSelection);
+  const {
+    environment,
+    device,
+    detectedModel,
+    participantName,
+    androidVibrationPreference,
+    setAndroidVibrationPreference,
+    iosVibrationPreference,
+    setIOSVibrationPreference,
+  } = useMeasurementSettings();
+  const focused = useRef(false);
   const controller = useRef<DampingController | null>(null);
   const sessionRef = useRef<DampingSession | null>(null);
   const mounted = useRef(false);
@@ -91,28 +88,44 @@ export function usePinchSession() {
     if (mounted.current) setTesting(false);
   }, []);
 
-  const persist = useCallback(async (session: DampingSession) => {
-    if (mounted.current) {
-      setBusy(true);
-      setFile(null);
-      setSaveError(null);
-    }
-    operation.current = true;
-    sessionRef.current = session;
+  const presentShare = useCallback(async (saved: SavedFile, session: DampingSession) => {
+    setActionError(null);
     try {
-      const saved = await saveSession(session);
-      if (mounted.current) setFile(saved);
+      await shareSession(saved, session);
     } catch (error) {
-      if (mounted.current) setSaveError(errorMessage(error));
-    } finally {
-      operation.current = false;
-      if (mounted.current) {
-        setBusy(false);
-        setSnapshot((current) => ({ ...current, stage: 'result', session }));
-        controller.current?.settle(session);
-      }
+      if (mounted.current) setActionError(errorMessage(error));
     }
   }, []);
+
+  const persist = useCallback(
+    async (session: DampingSession, shareAfterSave = false) => {
+      if (mounted.current) {
+        setBusy(true);
+        setFile(null);
+        setSaveError(null);
+      }
+      operation.current = true;
+      sessionRef.current = session;
+      try {
+        const saved = await saveSession(session);
+        if (!mounted.current) return;
+        setFile(saved);
+        if (shareAfterSave && focused.current && AppState.currentState === 'active') {
+          await presentShare(saved, session);
+        }
+      } catch (error) {
+        if (mounted.current) setSaveError(errorMessage(error));
+      } finally {
+        operation.current = false;
+        if (mounted.current) {
+          setBusy(false);
+          setSnapshot((current) => ({ ...current, stage: 'result', session }));
+          controller.current?.settle(session);
+        }
+      }
+    },
+    [presentShare],
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -141,20 +154,18 @@ export function usePinchSession() {
           if (mounted.current) setSnapshot(next);
         },
         onFinish: (session) => {
-          void persist(session);
+          void persist(session, session.session.status === 'completed');
         },
       },
       protocol,
     );
     controller.current = instance;
     if (supportsLive) {
-      void Promise.all([sensorAccess(Accelerometer), sensorAccess(Gyroscope)]).then(
-        ([accel, gyro]) => {
-          if (!mounted.current) return;
-          setSensor(accel.available ? 'available' : 'unavailable');
-          setGyroAccess(gyro);
-        },
-      );
+      const sensors = vibrationOnly ? [Accelerometer, Gyroscope] : [Gyroscope];
+      void Promise.all(sensors.map((source) => sensorAccess(source))).then((access) => {
+        if (mounted.current)
+          setSensor(access.every((s) => s.available) ? 'available' : 'unavailable');
+      });
     }
     const stateListener = AppState.addEventListener('change', (state) => {
       if (state !== 'active') {
@@ -177,16 +188,17 @@ export function usePinchSession() {
       cancelTest();
       instance.dispose();
     };
-  }, [cancelTest, persist]);
+  }, [cancelTest, persist, protocol, vibrationOnly]);
 
   useFocusEffect(
-    useCallback(
-      () => () => {
+    useCallback(() => {
+      focused.current = true;
+      return () => {
+        focused.current = false;
         cancelTest();
         controller.current?.stop('aborted', 'screen_leave');
-      },
-      [cancelTest],
-    ),
+      };
+    }, [cancelTest]),
   );
 
   const active = snapshot.stage === 'countdown' || snapshot.stage === 'recording';
@@ -210,11 +222,7 @@ export function usePinchSession() {
     };
   }, [active]);
 
-  const start = async (
-    environment: MeasurementEnvironment,
-    device: string,
-    participantName: string,
-  ) => {
+  const start = async () => {
     if (
       !supportsLive ||
       sensor !== 'available' ||
@@ -224,7 +232,7 @@ export function usePinchSession() {
     )
       return;
     const name = participantName.trim();
-    if (!name) {
+    if (!name && !vibrationOnly) {
       setActionError('측정할 사람의 이름을 입력해 주세요.');
       return;
     }
@@ -238,20 +246,27 @@ export function usePinchSession() {
         sensorAccess(Accelerometer, true),
         sensorAccess(Gyroscope, true),
       ]);
-      if (!mounted.current) return;
-      setGyroAccess(gyro);
+      if (!mounted.current || !focused.current) return;
       if (AppState.currentState !== 'active')
         throw new Error('앱을 화면에 연 상태에서 다시 시작해 주세요.');
-      if (!accel.available || accel.permission !== 'granted')
-        throw new Error('가속도계 접근 권한을 확인해 주세요.');
-      if (vibrationEnabled) prepareContinuousVibration(iosVibrationPreference);
-      controller.current?.start(
+      if (
+        vibrationOnly &&
+        (!accel.available ||
+          accel.permission !== 'granted' ||
+          !gyro.available ||
+          gyro.permission !== 'granted')
+      )
+        throw new Error('가속도계와 자이로 센서의 접근 권한을 확인해 주세요.');
+      if (!gyro.available || gyro.permission !== 'granted')
+        throw new Error('Z축 감쇠율 측정에 필요한 자이로 센서 접근 권한을 확인해 주세요.');
+      prepareContinuousVibration(iosVibrationPreference);
+      const started = controller.current?.start(
         {
           id: `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
           participant_name: name,
           data_origin: 'live',
           device: {
-            model: device || null,
+            model: device.trim() || detectedModel,
             detected_model: detectedModel,
             os: Platform.OS,
             os_version: String(Platform.Version),
@@ -264,8 +279,8 @@ export function usePinchSession() {
         },
         androidVibrationPreference,
         iosVibrationPreference,
-        vibrationEnabled,
       );
+      if (!started) throw new Error('측정을 시작하지 못했습니다. 다시 시도해 주세요.');
     } catch (error) {
       if (mounted.current) setActionError(errorMessage(error));
     } finally {
@@ -275,13 +290,7 @@ export function usePinchSession() {
   };
 
   const testVibration = () => {
-    if (
-      !vibrationEnabled ||
-      !supportsLive ||
-      snapshot.stage !== 'ready' ||
-      testTimer.current ||
-      operation.current
-    )
+    if (!supportsLive || snapshot.stage !== 'ready' || testTimer.current || operation.current)
       return;
     setActionError(null);
     try {
@@ -357,11 +366,8 @@ export function usePinchSession() {
     if (!file || !sessionRef.current || operation.current) return;
     operation.current = true;
     setBusy(true);
-    setActionError(null);
     try {
-      await shareSession(file, sessionRef.current);
-    } catch (error) {
-      if (mounted.current) setActionError(errorMessage(error));
+      await presentShare(file, sessionRef.current);
     } finally {
       operation.current = false;
       if (mounted.current) setBusy(false);
@@ -383,15 +389,11 @@ export function usePinchSession() {
     ...snapshot,
     supportsLive,
     sensor,
-    gyroAccess,
     file,
     saveError,
     actionError,
     busy,
     testing,
-    vibrationEnabled,
-    setVibrationEnabled,
-    detectedModel,
     androidVibrationPreference,
     setAndroidVibrationPreference,
     iosVibrationPreference,

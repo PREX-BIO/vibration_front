@@ -1,15 +1,28 @@
-# Vibration · 진동 신호 감소율 관찰
+# Vibration · Z축 각속도 감쇠율 측정
 
-React Native / Expo 기반의 31초 OFF/ON 짝 측정 앱입니다. 같은 힘으로 집은 OFF와 ON을
-네 단계에서 기록하고, 가속도와 각속도의 고정된 관측 주기 성분을 각각 비교합니다.
-각 단계에서 같은 주파수의 OFF/ON RMS 제곱 차이로 남은 진동 성분을 추정합니다. 감소율의 분모는 가벼운 접촉에서 같은 방식으로 구한 추정값입니다.
-현재 기록은 schema 5.0입니다. [이전 31초 연속 진동 명세 v4](agent/DAMPING_MEASUREMENT_SPEC_31S.md)와
-과거 JSON은 호환 경로로 유지하며 새 짝 측정으로 변환하지 않습니다. 힘·kgf 환산은 하지 않습니다.
+준비 3초 동안 휴대폰을 놓고 엄지와 검지를 양옆에 가볍게 댑니다. 이후 같은 손 위치에서 27초를 기록합니다.
+
+| 측정 시간 | 진동 | 동작                                                                          |
+| --------- | ---- | ----------------------------------------------------------------------------- |
+| 0~3초     | OFF  | 누르지 않고 단순 접촉을 유지합니다.                                           |
+| 3~9초     | ON   | 손을 떼거나 다시 대지 않고 같은 접촉을 유지합니다. 이 구간이 비교 기준입니다. |
+| 9~15초    | ON   | 약하게 집습니다.                                                              |
+| 15~21초   | ON   | 중간 세기로 집습니다.                                                         |
+| 21~27초   | ON   | 강하게 집고 종료 안내 후 손을 풉니다.                                         |
+
+진동 ON 단계의 첫 1초를 제외하고, 각 단계 안에 들어오는 2초 창을 0.5초 간격으로 분석합니다. 단계 대표값은 유효한 창들의 자이로 Z축 AC RMS 중앙값(rad/s)입니다. 감쇠율(%)은 `100 × (1 − 단계 대표값 / 진동 ON 단순 접촉 대표값)`입니다. 무진동 단계는 배경 비교용입니다.
+
+측정 중에는 현재 단계와 시간을 표시합니다. 휴대폰에서 측정이 정상적으로 끝나면 JSON을 앱에 저장하고 공유창을 엽니다. 공유창을 닫았거나 집기 측정의 관찰 응답을 추가했다면 **JSON 공유**로 같은 기록을 다시 보낼 수 있습니다. JSON에는 두 센서의 X·Y·Z 원본(가속도 g, 중력 포함 / 각속도 rad/s), 창별 AC RMS와 구간 분석값이 들어갑니다.
+
+**진동만 측정**은 메인의 ‘측정 시작’ 위에서 엽니다. 준비 3초 동안 휴대폰을 놓고 손을 뗀 뒤, 진동 ON 10초와 OFF 10초를 연속 기록합니다. JSON 9.0의 `vibration_only_comparison`에는 각 상태 안에 완전히 들어온 유효한 2초 창의 축별 AC RMS 중앙값과 ON − OFF 차이를 센서별 X·Y·Z 순서로 저장합니다.
+
+두 측정 화면의 **기종 모델 코드**는 자동으로 채워지며 직접 수정할 수 있습니다. 빈칸으로 두면 감지한 값을 사용합니다. JSON의 `device.model`에는 최종 선택값을, `device.detected_model`에는 자동 감지값을 기록합니다.
+
+공유 파일명은 `모델코드_측정종류_UTC시작시각.json`입니다. 예를 들어 진동만 측정은 `iPhone16,1_vibration-only_20261211T054149123Z.json`, 전체 측정은 `SM-S928N_full_20261211T054149123Z.json`입니다. 파일명에는 영문·숫자로 표기 가능한 모델 코드를 사용하고, 해당 값이 없으면 `unknown-model`로 저장합니다.
 
 ## 실행
 
-측정 준비 화면에서 다음 환경을 선택합니다. 선택값은 측정 JSON의 `setup`에 기록되며,
-결과 화면과 JSON 불러오기에서도 확인할 수 있습니다. 다시 측정할 때는 선택을 유지합니다.
+측정 준비 화면에서 다음 환경을 선택합니다. 선택값은 측정 JSON의 `setup`에 기록됩니다. 다시 측정할 때는 선택을 유지합니다.
 
 | 항목        | 선택                                                           | JSON 필드                                                                                          |
 | ----------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
@@ -22,7 +35,6 @@ React Native / Expo 기반의 31초 OFF/ON 짝 측정 앱입니다. 같은 힘�
 `case_on`은 케이스 재질에서 계산합니다. 이전 필드인 `table_material`은 책상일 때 재질을
 기록하고 바닥일 때는 `null`로 남깁니다. 기존 JSON에 없는 케이스 재질은 임의로 채우지 않습니다.
 화면이 아래로 향하는 조건은 측정 시작 후 준비 3초 동안 뒤집어 놓도록 안내합니다.
-화면은 밝은 중립 배경을 사용하며 감소율은 파랑, 가속도는 청록, 각속도는 주황으로 구분합니다.
 
 Expo SDK **58.0.26**, React Native **0.88.1**, React **19.3.0**을 유지합니다.
 Node.js 24 LTS와 npm을 사용합니다.
@@ -39,24 +51,24 @@ npm run build:android
 npm run start:clear
 ```
 
-- **Android:** Expo Go 또는 직접 빌드한 앱에서 측정합니다. 기본 `Vibration.vibrate(4000, false)`를 각 ON 구간에 요청하며, `android.permission.VIBRATE`는 앱 설정에 포함되어 있습니다.
+- **Android:** Expo Go 또는 직접 빌드한 앱에서 측정합니다. 기본 방식은 전체 측정 길이만큼 연속 진동을 한 번 요청하며, `android.permission.VIBRATE`는 앱 설정에 포함되어 있습니다.
   모든 기기는 기본 방식으로 시작합니다. 진동이 중간에 끊기면 준비 화면에서 **파형 1회**를 선택해 다시 측정합니다.
   별도 앱 빌드에는 Android SDK·JDK와 USB 디버깅을 켠 기기가 필요합니다.
 - **iPhone:** 로컬 Core Haptics 모듈을 포함해 빌드한 앱에서 측정합니다. iOS Expo Go에는 해당 모듈이
   없어 연속 진동을 실행할 수 없습니다. 정상 작동하는 Xcode·CocoaPods와 기기 서명이 필요합니다.
   본인 기기 테스트는 무료 Apple 계정의 Personal Team으로 가능하며, 무료 서명은 7일 후 재설치가 필요합니다.
-- **웹·시뮬레이터:** **합성 시험 보기**와 **저장한 JSON 불러오기**를 사용합니다.
+- **웹·시뮬레이터:** **합성 JSON 생성**와 **저장한 JSON 불러오기**를 사용합니다.
 
 [React Native 진동 API](https://reactnative.dev/docs/vibration),
 [Expo 로컬 모듈 안내](https://docs.expo.dev/modules/get-started/),
 [Apple Personal Team 안내](https://developer.apple.com/help/account/basics/about-your-developer-account/)
 
-## iPhone 진동음으로 주파수 후보 확인
+## 이전 31초 기록의 iPhone 진동음으로 주파수 후보 확인
 
 Mac 마이크로 녹음한 진동음을 OFF/ON 구간으로 나누어 분석합니다. **소리의 주파수 후보를
 찾는 진단이며, 모터의 기계적인 기본 주파수를 확정하는 측정은 아닙니다.** 가장 큰 피크가
 배음이나 책상 공진일 수 있으므로 결과의 `motor_frequency_hz`는 항상 `null`입니다.
-오디오 분석은 앱의 진동 설정을 변경하지 않습니다. 현재 iOS 설정은 intensity 1.0, sharpness 미지정이며 네 번의 4초 ON 구간을 사용합니다.
+오디오 분석은 앱의 진동 설정을 변경하지 않습니다. 이전 31초 짝 측정의 iOS 설정은 intensity 1.0, sharpness 미지정이며 네 번의 4초 ON 구간을 사용합니다.
 
 1. iPhone 15 Pro에서 **기본 방식**을 선택합니다. 화면 아래·케이스 없음·목재 책상 조건을
    유지하고, 환경 메모에 `주파수 진단: 전 구간 최소 접촉 유지`를 입력합니다.
@@ -209,7 +221,7 @@ npm run build:ios:unsigned
 [러너 및 사용량 안내](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
 [Sideloadly 설치·갱신 안내](https://sideloadly.io/faq)
 
-## 사용 순서
+## 이전 31초 OFF/ON 짝 측정 기록 (schema 5.0)
 
 1. 측정자 이름과 휴대폰 방향·케이스·책상/바닥 재질을 입력합니다.
 2. 진동 방식 선택 후 **진동 시험 → 네, 느껴졌어요**를 누릅니다. 전체 진동 OFF 대조 측정은 **진동 끄기**를 선택하면 시험을 건너뜁니다.
@@ -256,7 +268,7 @@ Android Expo Go에서는 JS 새로고침으로 적용되며, 코드를 내장한
 진동 길이 0, 요청·성공 여부 `null`과 `vibration_disabled` 이벤트를 저장합니다.
 다시 측정할 때 선택을 유지하므로 진동을 켜려면 기본 방식 또는 파형 1회를 선택하세요.
 
-## 계산·시간·품질
+### 이전 짝 측정 계산·시간·품질
 
 - 두 센서 모두 10ms(100Hz)를 요청하며 실제 timestamp와 JS 수신 시각을 기록합니다.
 - OFF의 전체 변동은 축별 평균을 제거한 3축 AC RMS입니다. 집은 상태의 떨림·센서 변동을 포함하며 사람이 만든 성분만 분리한 값은 아닙니다. 가속도는 JSON에서 g, 화면에서 mg이고 각속도는 rad/s입니다.
@@ -274,14 +286,14 @@ Android Expo Go에서는 JS 새로고침으로 적용되며, 코드를 내장한
 과거 v3/v4 기록의 시간표·전체 RMS 기준·배경 보정은 각 기록의 분석 버전으로 재계산합니다.
 새 짝 측정에 이전 OFF 배경 제곱 차감 보정을 적용하지 않습니다.
 
-## 저장·재생
+### 이전 짝 측정 저장·재생
 
 측정 준비 화면에서 측정자 이름을 입력해야 새 측정을 시작할 수 있습니다. 이름의 앞뒤 공백을
 제거하여 `session.participant_name`에 저장하며, 결과 화면에서도 확인할 수 있습니다.
 같은 화면에서 다음 측정을 준비할 때 이름은 유지되므로 사람이 바뀌면 수정해 주세요.
 이름이 없는 과거 JSON도 불러올 수 있으며, 결과에는 ‘미기록’으로 표시됩니다.
 
-v5 파일은 `damping_YYYYMMDDTHHMMSSZ_<sessionId>.json`입니다.
+과거 v5 파일명은 `damping_YYYYMMDDTHHMMSSZ_<sessionId>.json`이었습니다.
 
 - `schema_version=5.0`
 - `protocol_version=expo_paired_off_on_31s_ios_v1` 또는 `expo_paired_off_on_31s_android_v1`
@@ -293,6 +305,8 @@ v5 파일은 `damping_YYYYMMDDTHHMMSSZ_<sessionId>.json`입니다.
 - 두 센서 전체 원본, 전체 변동 이동 창 `features`, 센서별 짝 분석 `paired`
 - `paired.references`: 센서별 기준 구간·관측 주파수·기준 ON 주기 RMS·보정 기준값(`baseline_estimated_periodic_rms`)·탐색 범위
 - `paired.pairs[].sensors`: OFF/ON 구간과 원본 표본 ID, 품질, 전체·주기·잔여 RMS, 설명 분산, 진폭 차이, 부호 있는 제곱 차이(`periodic_power_difference`), 추정값(`estimated_periodic_rms`), 감소율
+- 각 센서의 `off`·`on`·힘 풀기 창에 `axis_ac_rms`(전체 변동)와 `axis_periodic_rms`(해당 센서의 기준 주파수 성분)를 [X, Y, Z] 순서로 저장합니다. 단위는 가속도 g, 각속도 rad/s입니다. 유효한 전체 변동은 주파수 적합이 불가능해도 남습니다. 이전 짝 측정 JSON도 원본을 불러오면 축별 값이 재계산됩니다.
+- 측정 중에는 축별 전체 변동 표를 확인하고, 가속도·각속도 그래프 위의 **합성 / X / Y / Z**로 시간에 따른 변화를 볼 수 있습니다. 결과에서 손 동작이나 그래프 시점을 선택하면 해당 단계의 축별 OFF·ON과 가벼운 접촉 기준값을 비교할 수 있습니다. 가속도는 화면에 mg로 표시합니다.
 - `paired.release`: 힘을 푼 후 별도 요약; `config.periodic_analysis`: 알고리즘·탐색 간격·판정 정책
 - 새 분석은 기존 `baseline` 필드를 사용하지 않으며 paired의 센서별 기준을 사용합니다.
 - 과거 보정 v2에만 `background`, `features[].background_corrected`, `summary.phases[].background_corrected_*` 포함
@@ -306,7 +320,7 @@ v5 파일은 `damping_YYYYMMDDTHHMMSSZ_<sessionId>.json`입니다.
 센서 구독과 타이머만 정리합니다. 마지막 불완전한 2초 창은 일반 특징으로 만들지 않고 원본만 남깁니다.
 준비 카운트다운 취소는 세션 파일을 만들지 않습니다. 프로세스 강제 종료 복구는 포함하지 않습니다.
 
-**JSON 불러오기**는 원본을 덮어쓰지 않고 새 ID의 `replay` 기록을 만듭니다. v3/v4/v5는 저장된 설정과 실제
+**JSON 불러오기**는 원본을 덮어쓰지 않고 새 ID의 `replay` 기록을 만듭니다. v3/v4/v5/v6는 저장된 설정과 실제
 시각으로 재계산합니다. 이전 v1/v2의 35초 파일은 원래 프로토콜·35초 시간축을 유지하고, 2초 분석을
 적용한 별도 결과로 저장합니다. `source_session_id`, 원본 스키마·분석 버전을 남기고 없는 각속도는 만들지 않습니다.
 이전 분석 v1의 기록은 OFF 배경을 빼지 않은 계산을 유지합니다. 과거 보정 v2의 배경·보정
@@ -315,13 +329,13 @@ v5 파일은 `damping_YYYYMMDDTHHMMSSZ_<sessionId>.json`입니다.
 
 제공된 이전 실측 파일을 새 분석으로 읽은 예시는 [별도 재생 JSON](artifacts/shared-record-damping-v3.json)에 있습니다.
 이 기록은 실제 안내 경계와 2초 창 정렬상 기준에 포함되는 창이 없어 감소율이 null입니다. 이전 v2 재계산
-산출물은 변경하지 않았습니다. 새 31초 짝 기록은 v5로 저장합니다. 과거 72초 v3 파일은 자체 시간표와 분석 버전을 유지합니다.
+산출물은 변경하지 않았습니다. 31초 짝 기록은 v5입니다. 과거 72초 v3 파일은 자체 시간표와 분석 버전을 유지합니다.
 
 ## 코드와 검증
 
 ```text
-src/config/dampingProtocol.ts  # 31초 시간표·고정 분석 설정
-src/types/damping.ts           # v5 짝 분석·원본 계약 및 구버전 호환
+src/config/dampingProtocol.ts  # 연속 집기 및 이전 측정 시간표
+src/types/damping.ts           # 측정 JSON 형식 및 구버전 호환
 src/lib/dampingController.ts   # 두 센서 수집·실제 안내·진동·중단
 src/lib/dampingSignal.ts       # 순수 RMS·품질·기준·감소율·분위수
 src/lib/dampingReplay.ts       # 합성 시험·v3/v4/v5 재생·이전 파일 변환
@@ -340,10 +354,9 @@ src/lib/sessionFile*.ts        # 네이티브/웹 저장·내보내기
 이전 `sessionController.ts`, `signal.ts`, 힘 모델 파일은 기존 기록 호환 및 회귀 테스트용으로 남아 있습니다.
 현재 실측은 `DampingController`와 `dampingSignal`을 사용합니다.
 iOS 프로토콜은 `ios_core_haptics_continuous` 모드로만 완료 처리합니다. Android는 같은 시간표를
-`expo_paired_off_on_31s_android_v1`로 구분해 저장하며 iOS 측정으로 표시하지 않습니다.
+`gyro_z_four_levels_24s_android_v1`로 구분해 저장합니다.
 
-네이티브 모듈 API도 변경했으므로 이번 수정은 Metro 새로고침만으로 적용되지 않습니다.
-Xcode의 기존 `ios/Vibration.xcworkspace`에서 iPhone을 선택하고 ⌘R로 다시 빌드·설치하세요.
+기존 연속 진동 모듈(API 5)이 설치된 개발 빌드에서는 Metro 리로드로 이번 시간표와 분석을 적용합니다. 처음 설치할 때는 Xcode의 `ios/Vibration.xcworkspace`에서 iPhone을 선택하고 ⌘R로 빌드합니다.
 빌드 스크립트 호환 설정은 로컬 Expo config plugin으로 유지합니다.
 
 ```sh

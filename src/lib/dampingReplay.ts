@@ -6,6 +6,19 @@ import {
   PAIRED_ANALYSIS_VERSION,
   isPairedAnalysisVersion,
   isPairedProtocol,
+  LEGACY_GYRO_Z_ANALYSIS_VERSION,
+  GYRO_Z_ANALYSIS_VERSION,
+  RAMP_ANALYSIS_VERSION,
+  LEGACY_RAMP_ANALYSIS_VERSION,
+  isRampAnalysisVersion,
+  VIBRATION_ONLY_ANALYSIS_VERSION,
+  vibrationOnlyProtocolForPlatform,
+  legacyRampProtocolForPlatform,
+  legacyGyroProtocolForPlatform,
+  usesAxisComponents,
+  rampProtocolForPlatform,
+  isGyroZProtocol,
+  pairedDampingProtocolForPlatform,
   dampingProtocolForPlatform,
   phaseSettle,
   recordingDuration,
@@ -72,24 +85,25 @@ export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): 
       detail: 'synthetic; no cue or motor executed',
     });
   }
-  s.vibration = {
-    ...s.vibration,
-    pattern: null,
-    duration_ms: s.config.vibration_end_ms - s.config.vibration_start_ms,
-    start_request_ms: 0,
-    schedule_request_ms: 0,
-    scheduled_start_ms: s.config.vibration_start_ms,
-    scheduled_end_ms: s.config.vibration_end_ms,
-    stop_request_ms: s.config.vibration_end_ms,
-    start_succeeded: true,
-    stop_succeeded: true,
-  };
+  if (config.vibration_enabled !== false)
+    s.vibration = {
+      ...s.vibration,
+      pattern: null,
+      duration_ms: s.config.vibration_end_ms - s.config.vibration_start_ms,
+      start_request_ms: 0,
+      schedule_request_ms: 0,
+      scheduled_start_ms: s.config.vibration_start_ms,
+      scheduled_end_ms: s.config.vibration_end_ms,
+      stop_request_ms: s.config.vibration_end_ms,
+      start_succeeded: true,
+      stop_succeeded: true,
+    };
   s.events.push(
     {
       type: 'record_start',
       planned_ms: 0,
       actual_ms: 0,
-      phase_id: 'off_pre',
+      phase_id: s.phases[0].phase_id,
       sensor: null,
       detail: 'synthetic; no acquisition executed',
     },
@@ -105,7 +119,7 @@ export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): 
       type: 'vibration_cancel_request',
       planned_ms: s.config.vibration_end_ms,
       actual_ms: s.config.vibration_end_ms,
-      phase_id: phaseAtActual(s.phases, s.config.vibration_end_ms)!.phase_id,
+      phase_id: phaseAtActual(s.phases, s.config.vibration_end_ms - 1e-6)!.phase_id,
       sensor: null,
       detail: 'synthetic; no motor command executed',
     },
@@ -113,11 +127,13 @@ export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): 
       type: 'record_stop',
       planned_ms: duration,
       actual_ms: duration,
-      phase_id: 'off_post',
+      phase_id: s.phases[s.phases.length - 1].phase_id,
       sensor: null,
       detail: 'synthetic complete',
     },
   );
+  if (config.vibration_enabled === false)
+    s.events = s.events.filter((e) => !e.type.startsWith('vibration_'));
   s.events.sort((a, b) => a.actual_ms - b.actual_ms);
   for (let t = 0; t < duration; t += 10) {
     const p = phaseAtActual(s.phases, t)!;
@@ -137,8 +153,11 @@ export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): 
       sensor_timestamp_s: 5000 + t / 1000,
       t_receive_ms: t,
       x: Math.SQRT2 * amplitude * Math.sin((2 * Math.PI * 10 * t) / 1000),
-      y: 0,
-      z: 1,
+      y:
+        usesAxisComponents(config) && p.motor_on && config.vibration_enabled !== false
+          ? 0.008 * (t / duration) * Math.sin((2 * Math.PI * 26 * t) / 1000)
+          : 0,
+      z: usesAxisComponents(config) ? 1 + 0.004 * Math.cos((2 * Math.PI * 8 * t) / 1000) : 1,
       phase_id: p.phase_id,
       valid: true,
       reasons: [],
@@ -148,9 +167,25 @@ export function createDampingExample(config: DampingConfig = DAMPING_PROTOCOL): 
         sample_id: t / 20,
         sensor_timestamp_s: 9000 + t / 1000,
         t_receive_ms: t + 2,
-        x: 0,
-        y: 0,
-        z: p.target_level === 'medium' ? 0.1 : 0.015,
+        x: usesAxisComponents(config) ? 0.03 * Math.cos((2 * Math.PI * 5 * t) / 1000) : 0,
+        y:
+          usesAxisComponents(config) && p.motor_on && config.vibration_enabled !== false
+            ? 0.02 * Math.cos((2 * Math.PI * 12.5 * t) / 1000)
+            : 0,
+        z: isGyroZProtocol(config)
+          ? (
+              {
+                contact_quiet: 0.002,
+                contact_ref: 0.04,
+                untouched: 0.04,
+                low: 0.03,
+                medium: 0.02,
+                high: 0.01,
+              } as Record<string, number>
+            )[p.phase_id] * Math.cos((2 * Math.PI * 10 * t) / 1000)
+          : p.target_level === 'medium'
+            ? 0.1
+            : 0.015,
         phase_id: p.phase_id,
         valid: true,
         reasons: [],
@@ -239,7 +274,7 @@ function validatePaired(s: DampingSession, fail: () => void) {
     v = s.vibration,
     android = c.vibration_mode === 'android_continuous',
     enabled = c.vibration_enabled !== false;
-  const expected = dampingProtocolForPlatform(android ? 'android' : 'ios');
+  const expected = pairedDampingProtocolForPlatform(android ? 'android' : 'ios');
   if (c.analysis_version === LEGACY_PAIRED_ANALYSIS_VERSION) {
     expected.analysis_version = LEGACY_PAIRED_ANALYSIS_VERSION;
     expected.periodic_analysis = {
@@ -393,7 +428,7 @@ function validateDamping(input: unknown): asserts input is DampingSession {
   };
   if (
     !record(input) ||
-    !['3.0', '4.0', '5.0'].includes(String(input.schema_version)) ||
+    !['3.0', '4.0', '5.0', '6.0', '7.0', '8.0', '9.0'].includes(String(input.schema_version)) ||
     !record(input.session) ||
     !record(input.config) ||
     !record(input.raw) ||
@@ -401,6 +436,13 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     !record(input.setup) ||
     !record(input.vibration) ||
     !Array.isArray(input.phases)
+  )
+    return fail();
+  if (
+    input.schema_version === '9.0' &&
+    (input.setup.hand !== 'none' ||
+      input.setup.pinch_type !== 'none' ||
+      input.setup.contact_points !== 'none')
   )
     return fail();
   if (!validSetupExtension(input.setup)) return fail();
@@ -423,9 +465,15 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     (c.recording_duration_ms ?? c.duration_ms) !== s.planned_duration_ms ||
     !['live', 'replay', 'synthetic_test'].includes(String(input.data_origin)) ||
     input.metric_scope !==
-      (input.schema_version === '5.0'
-        ? 'paired_periodic_component_comparison'
-        : 'observed_acceleration_variation') ||
+      (input.schema_version === '9.0'
+        ? 'vibration_on_off_axis_comparison'
+        : ['7.0', '8.0'].includes(String(input.schema_version))
+          ? 'gyro_z_relative_damping'
+          : input.schema_version === '6.0'
+            ? 'axis_acceleration_components'
+            : input.schema_version === '5.0'
+              ? 'paired_periodic_component_comparison'
+              : 'observed_acceleration_variation') ||
     input.motor_isolation !== 'not_established' ||
     ![
       'accel_ac_rms_2s_fixed_baseline_v1',
@@ -433,17 +481,35 @@ function validateDamping(input: unknown): asserts input is DampingSession {
       BACKGROUND_ANALYSIS_VERSION,
       LEGACY_PAIRED_ANALYSIS_VERSION,
       PAIRED_ANALYSIS_VERSION,
+      LEGACY_GYRO_Z_ANALYSIS_VERSION,
+      GYRO_Z_ANALYSIS_VERSION,
+      RAMP_ANALYSIS_VERSION,
+      LEGACY_RAMP_ANALYSIS_VERSION,
+      VIBRATION_ONLY_ANALYSIS_VERSION,
     ].includes(String(input.analysis_version)) ||
     c.analysis_version !== input.analysis_version ||
     c.protocol_version !== input.protocol_version ||
     c.window_ms !== 2000 ||
-    c.hop_ms !== 100 ||
-    c.phase_settle_ms !== 2000 ||
+    c.hop_ms !==
+      (['6.0', '7.0', '8.0', '9.0'].includes(String(input.schema_version)) ? 500 : 100) ||
+    c.phase_settle_ms !==
+      (['7.0', '8.0'].includes(String(input.schema_version))
+        ? DAMPING_PROTOCOL.phase_settle_ms
+        : ['6.0', '9.0'].includes(String(input.schema_version))
+          ? 0
+          : 2000) ||
     !Array.isArray(c.phases) ||
     !input.phases.length ||
     input.phases.length > 30
   )
     return fail();
+  if (
+    (input.schema_version === '9.0') !== (c.analysis_version === VIBRATION_ONLY_ANALYSIS_VERSION) ||
+    (input.schema_version === '7.0') !== (c.analysis_version === LEGACY_GYRO_Z_ANALYSIS_VERSION) ||
+    (input.schema_version === '8.0') !== (c.analysis_version === GYRO_Z_ANALYSIS_VERSION)
+  )
+    return fail();
+  if ((input.schema_version === '6.0') !== isRampAnalysisVersion(c.analysis_version)) return fail();
   if ((input.schema_version === '5.0') !== isPairedAnalysisVersion(c.analysis_version))
     return fail();
   if (
@@ -506,7 +572,10 @@ function validateDamping(input: unknown): asserts input is DampingSession {
   )
     return fail();
   if (
-    !input.phases.some((p) => (p as Record<string, unknown>).phase_id === c.reference_phase_id) ||
+    (!['6.0', '9.0'].includes(String(input.schema_version)) &&
+      !input.phases.some(
+        (p) => (p as Record<string, unknown>).phase_id === c.reference_phase_id,
+      )) ||
     !record(input.observations) ||
     !record(input.device.sensors) ||
     !Array.isArray(input.events)
@@ -547,9 +616,10 @@ function validateDamping(input: unknown): asserts input is DampingSession {
   if (motorDisabled) {
     const v = input.vibration;
     if (
-      !['4.0', '5.0'].includes(String(input.schema_version)) ||
+      !['4.0', '5.0', '6.0'].includes(String(input.schema_version)) ||
       (c.analysis_version !== 'accel_ac_rms_2s_continuous_31s_v1' &&
-        !isPairedAnalysisVersion(c.analysis_version)) ||
+        !isPairedAnalysisVersion(c.analysis_version) &&
+        !isRampAnalysisVersion(c.analysis_version)) ||
       v.api !== 'none' ||
       v.duration_ms !== 0 ||
       v.duration_s !== 0 ||
@@ -581,6 +651,72 @@ function validateDamping(input: unknown): asserts input is DampingSession {
     )
       return fail();
   } else if (input.vibration.api === 'none') return fail();
+  if (['6.0', '7.0', '8.0', '9.0'].includes(String(input.schema_version))) {
+    const android = c.vibration_mode === 'android_continuous';
+    const platform = android ? 'android' : 'ios';
+    const expected =
+      c.analysis_version === VIBRATION_ONLY_ANALYSIS_VERSION
+        ? vibrationOnlyProtocolForPlatform(platform)
+        : c.analysis_version === LEGACY_RAMP_ANALYSIS_VERSION
+          ? legacyRampProtocolForPlatform(platform)
+          : c.analysis_version === RAMP_ANALYSIS_VERSION
+            ? rampProtocolForPlatform(platform)
+            : c.analysis_version === LEGACY_GYRO_Z_ANALYSIS_VERSION
+              ? legacyGyroProtocolForPlatform(platform)
+              : dampingProtocolForPlatform(platform);
+    for (const [key, value] of Object.entries(expected)) {
+      if (key === 'phases' || key === 'component_analysis' || key === 'vibration_enabled') continue;
+      if (c[key] !== value) return fail();
+    }
+    if (expected.component_analysis) {
+      if (
+        !record(c.component_analysis) ||
+        Object.entries(expected.component_analysis).some(
+          ([key, value]) => (c.component_analysis as Record<string, unknown>)[key] !== value,
+        )
+      )
+        return fail();
+    } else if (c.component_analysis !== undefined) return fail();
+    for (const phases of [input.phases, c.phases]) {
+      if (phases.length !== expected.phases.length) return fail();
+      for (const [i, p] of expected.phases.entries()) {
+        const actual = phases[i];
+        if (
+          !record(actual) ||
+          actual.phase_id !== p.phase_id ||
+          actual.planned_start_ms !== p.planned_start_ms ||
+          actual.planned_end_ms !== p.planned_end_ms ||
+          actual.target_level !== p.target_level ||
+          actual.motor_on !== p.motor_on
+        )
+          return fail();
+      }
+    }
+    const v = input.vibration;
+    if (
+      v.api !== (motorDisabled ? 'none' : android ? 'ReactNative.Vibration' : 'CoreHaptics') ||
+      ![v.scheduled_start_ms, v.scheduled_end_ms, v.duration_ms].every(nullable) ||
+      v.duration_s !== (motorDisabled ? 0 : expected.vibration_duration_ms! / 1000) ||
+      v.repeat !== false ||
+      !Array.isArray(v.native_events)
+    )
+      return fail();
+    if (
+      !motorDisabled &&
+      !android &&
+      (!record(v.ios_pattern) ||
+        !['standard', 'waveform_once'].includes(String(v.ios_pattern.mode)) ||
+        !matchesIOSHapticPattern(
+          v.ios_pattern,
+          buildIOSHapticPattern(
+            v.ios_pattern.mode === 'waveform_once' ? 'waveform_once' : 'standard',
+            expected.vibration_duration_ms!,
+          ),
+        ))
+    )
+      return fail();
+    return;
+  }
   if (input.schema_version === '5.0')
     return validatePaired(input as unknown as DampingSession, fail);
   const renewal = input.vibration.android_renewal;
@@ -871,7 +1007,14 @@ export function importDamping(input: unknown): DampingSession {
   if (record(input) && (input.schema_version === '1.0' || input.schema_version === '2.0'))
     return legacyDamping(input);
   validateDamping(input);
-  const copy = JSON.parse(JSON.stringify(input)) as DampingSession;
+  // Older 8.0 exports may include a microphone spectrum. Keep it in the source file only.
+  const motion: DampingSession & {
+    microphone?: unknown;
+    microphone_summary?: unknown;
+  } = { ...input };
+  delete motion.microphone;
+  delete motion.microphone_summary;
+  const copy: DampingSession = JSON.parse(JSON.stringify(motion));
   copy.source_session_id = input.session.id;
   copy.source_data_origin = input.source_data_origin ?? input.data_origin;
   copy.source_schema_version = input.schema_version;
